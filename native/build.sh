@@ -26,7 +26,7 @@ BUILD="$ROOT/build"
 PKG="$ROOT/package/PPSA99420"
 P5="$ROOT/tools/ps5app"
 
-mkdir -p "$BUILD/obj" "$BUILD/host"
+mkdir -p "$BUILD/obj" "$BUILD/host" "$PKG"
 
 # 0. fonts (embedded Inter family, SIL Open Font License)
 FONTS_DIR="$ROOT/assets/fonts"
@@ -36,10 +36,11 @@ fi
 
 # 1. host tool: ps5-native-tool (PIE -> PS5 ELF converter + fself signer)
 if [ ! -x "$BUILD/host/ps5-native-tool" ]; then
+    HOSTCXX=$(command -v clang++ || command -v clang++-18 || command -v clang++-19 || command -v g++)
     for n in native_app_builder self_container elf_object sce_module_writer; do
-        clang++ -std=c++20 -O2 -Wall -Wextra -c "$P5/$n.cpp" -o "$BUILD/host/$n.o"
+        "$HOSTCXX" -std=c++20 -O2 -Wall -Wextra -c "$P5/$n.cpp" -o "$BUILD/host/$n.o"
     done
-    clang++ "$BUILD/host/native_app_builder.o" "$BUILD/host/self_container.o" \
+    "$HOSTCXX" "$BUILD/host/native_app_builder.o" "$BUILD/host/self_container.o" \
         "$BUILD/host/elf_object.o" "$BUILD/host/sce_module_writer.o" \
         -lz -o "$BUILD/host/ps5-native-tool"
 fi

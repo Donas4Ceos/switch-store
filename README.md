@@ -5,7 +5,7 @@
 
   **A Switch game storefront for jailbroken PS5s.** Browse a catalogue with covers, pick a game, and let the console download it and drop it straight into EglantinePS5 — no PC in the loop.
 
-  [![Version](https://img.shields.io/badge/version-2.4.0-e60012?style=flat-square)](../../releases/latest)
+  [![Version](https://img.shields.io/badge/version-2.4.9-e60012?style=flat-square)](../../releases/latest)
   [![PS5](https://img.shields.io/badge/PS5-PPSA99420-003791?style=flat-square)](#install-on-ps5)
   [![Node](https://img.shields.io/badge/node-%E2%89%A522-3c873a?style=flat-square)](https://nodejs.org)
   [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -13,6 +13,9 @@
 </div>
 
 ![Switch Store web storefront](docs/screenshot-web.png)
+
+
+> **Forked version.** This is a fork of Switch Store (v2.4.9) by Odob. Changes: console-side browser link capture (Padrino/Orbit style, works with the PS5 alone, no PC server needed), JSON/percent-encoded URL capture for DataNodes, and archives without a ROM (e.g. emulator "updates") are extracted to `/data/eglantineps5/bundles/` instead of failing.
 
 ---
 

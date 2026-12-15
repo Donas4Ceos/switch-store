@@ -481,11 +481,44 @@ static int match_prefix(match_t* m, const unsigned char* bytes, size_t len, cons
     return 0;
 }
 
+/* JSON answers carry URLs escaped ("https:\/\/host\/x") or fully percent-encoded
+   ("https%3A%2F%2Fhost%2Fx", DataNodes' download2 reply). Build a normalized
+   copy so match_prefix sees them as plain URLs. Returns the new length. */
+static int hexv(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static size_t normalize_urls(const unsigned char* in, size_t len, unsigned char* out) {
+    size_t o = 0;
+    int decoding = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = in[i];
+        if (!decoding && (c == 'h' || c == 'H') && i + 12 < len &&
+            (!strncasecmp((const char*)in + i, "https%3A", 8) || !strncasecmp((const char*)in + i, "http%3A", 7)))
+            decoding = 1;
+        if (c == '\\' && i + 1 < len && in[i + 1] == '/') { out[o++] = '/'; i++; continue; }
+        if (decoding) {
+            if (boundary(c)) decoding = 0;
+            else if (c == '%' && i + 2 < len && hexv(in[i + 1]) >= 0 && hexv(in[i + 2]) >= 0) {
+                out[o++] = (unsigned char)(hexv(in[i + 1]) * 16 + hexv(in[i + 2]));
+                i += 2;
+                continue;
+            }
+        }
+        out[o++] = c;
+    }
+    return o;
+}
+
 /* ---------------- memory scan ---------------- */
 
 static int scan_region(match_t* m, int pid, uint64_t* pos_io, uint64_t end, uint64_t* budget) {
     unsigned char* buf = malloc(PROBE_CHUNK + PROBE_OVERLAP);
     if (!buf) return 0;
+    unsigned char* nbuf = malloc(PROBE_CHUNK + PROBE_OVERLAP);
     size_t carried = 0;
     uint64_t pos = *pos_io < 0x4000 ? 0x4000 : *pos_io;
     int rc_result = 0;
@@ -506,6 +539,13 @@ static int scan_region(match_t* m, int pid, uint64_t* pos_io, uint64_t end, uint
                 rc_result = 1;
                 break;
             }
+            if (nbuf) {
+                size_t nl = normalize_urls(buf, avail, nbuf);
+                if (nl != avail && (match_prefix(m, nbuf, nl, "https://") || match_prefix(m, nbuf, nl, "http://"))) {
+                    rc_result = 1;
+                    break;
+                }
+            }
             carried = avail < PROBE_OVERLAP ? avail : PROBE_OVERLAP;
             memmove(buf, buf + avail - carried, carried);
         }
@@ -515,6 +555,7 @@ static int scan_region(match_t* m, int pid, uint64_t* pos_io, uint64_t end, uint
     }
     *pos_io = pos;
     free(buf);
+    free(nbuf);
     return rc_result;
 }
 

@@ -18,7 +18,7 @@ import { Library } from "./lib/library.mjs";
 import { MirrorQueue } from "./lib/mirror.mjs";
 import { handleRomm } from "./lib/romm.mjs";
 import { capabilities } from "./lib/extract.mjs";
-import { classifyLink } from "./lib/hosts.mjs";
+import { classifyLink, hostOf, resolveDirect } from "./lib/hosts.mjs";
 import { request } from "./lib/util.mjs";
 import { DatanodesResolver } from "./lib/datanodes-resolver.mjs";
 
@@ -109,6 +109,33 @@ const server = createServer(async (req, res) => {
       } catch (err) {
         console.log(`[resolver] failed ${shareUrl}: ${err.message}`);
         return send(res, 502, { ok: false, error: err.message || "resolver failed" });
+      }
+    }
+
+    // ----- generic link resolver for the PS5 service (any locker) -----
+    // DataNodes needs the headless browser (Turnstile); the other lockers are
+    // handled by the plain page patterns in lib/hosts.mjs. The console posts
+    // {"url": ...} and gets {"ok":true,"url":...} back to download directly.
+    if (pathname === "/api/resolve") {
+      if (req.method !== "POST") return send(res, 405, { ok: false, error: "POST only" });
+      const b = await readBody(req);
+      const shareUrl = typeof b.url === "string" ? b.url.trim() : "";
+      if (!/^https?:\/\//i.test(shareUrl)) return send(res, 400, { ok: false, error: "bad url" });
+      const host = hostOf(shareUrl);
+      try {
+        let resolved;
+        if (host === "datanodes") {
+          resolved = await dnResolver.resolve(shareUrl, { timeoutMs: 90000 });
+        } else {
+          const r = await resolveDirect(shareUrl);
+          if (r.error) throw new Error(r.error);
+          resolved = r.url;
+        }
+        console.log(`[resolve] ${host || "direct"} ${shareUrl} -> ${resolved.slice(0, 90)}…`);
+        return send(res, 200, { ok: true, url: resolved });
+      } catch (err) {
+        console.log(`[resolve] failed ${shareUrl}: ${err.message}`);
+        return send(res, 502, { ok: false, error: err.message || "resolve failed" });
       }
     }
 

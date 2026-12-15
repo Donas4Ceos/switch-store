@@ -18,14 +18,14 @@ if [ ! -f "$BUILD/sqlite3.o" ] || [ "$SVC/vendor/sqlite/sqlite3.c" -nt "$BUILD/s
     echo "compiling sqlite3..."
     "$CC" -std=c11 -O2 -w -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_THREADSAFE=1 -DSQLITE_TEMP_STORE=3 -DSQLITE_DEFAULT_MEMSTATUS=0 -I"$SVC/vendor/sqlite" -c "$SVC/vendor/sqlite/sqlite3.c" -o "$BUILD/sqlite3.o"
 fi
-for f in switchd extract cookies; do
+for f in switchd extract cookies capture nsz; do
     echo "compiling $f.c..."
     "$CC" $CFLAGS -c "$SVC/$f.c" -o "$BUILD/$f.o"
 done
 "$CC" -c "$SVC/vendor/cjson/cJSON.c" -O2 -w -I"$SVC/vendor/cjson" -o "$BUILD/cJSON.o"
 
 echo "linking switchd.elf..."
-"$CC" -O2 "$BUILD/switchd.o" "$BUILD/extract.o" "$BUILD/cookies.o" "$BUILD/cJSON.o" "$BUILD/sqlite3.o" \
+"$CC" -O2 "$BUILD/switchd.o" "$BUILD/extract.o" "$BUILD/cookies.o" "$BUILD/capture.o" "$BUILD/nsz.o" "$BUILD/cJSON.o" "$BUILD/sqlite3.o" \
     -o "$BUILD/switchd.elf" \
     -L"$HB/lib" -lcurl -lpsl -lssl -lcrypto -lzstd -larchive -llzma -lbz2 -lz -lpthread -lm
 ls -l "$BUILD/switchd.elf"
