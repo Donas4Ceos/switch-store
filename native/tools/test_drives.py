@@ -651,10 +651,13 @@ FILES["/api_keys_manifest"] = json.dumps({
     ]
 }).encode()
 FILES["/api_keys_nested"] = json.dumps({
-    "data": {
-        "links": [
-            {"label": "DOWNLOAD", "href": "http://127.0.0.1:8099/keys_bundle.zip"},
-        ]
+    "ok": True,
+    "latest": {
+        "row": {
+            "links": [
+                {"label": "DOWNLOAD", "href": "http://127.0.0.1:8099/keys_bundle.zip"},
+            ]
+        }
     }
 }).encode()
 FILES["/api_keys_empty"] = json.dumps({

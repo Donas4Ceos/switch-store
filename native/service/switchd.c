@@ -7935,31 +7935,35 @@ static int keys_file_is_archive(const char* path) {
     return 0;
 }
 
+static cJSON* json_find_links_array(cJSON* node, int depth) {
+    if (!node || depth > 6) return NULL;
+    if (cJSON_IsObject(node)) {
+        cJSON* links = cJSON_GetObjectItemCaseSensitive(node, "links");
+        if (links && cJSON_IsArray(links)) return links;
+        for (cJSON* ch = node->child; ch; ch = ch->next) {
+            cJSON* found = json_find_links_array(ch, depth + 1);
+            if (found) return found;
+        }
+    } else if (cJSON_IsArray(node)) {
+        for (cJSON* ch = node->child; ch; ch = ch->next) {
+            cJSON* found = json_find_links_array(ch, depth + 1);
+            if (found) return found;
+        }
+    }
+    return NULL;
+}
+
 static int json_extract_links_href(const char* buf, size_t len, char* out, size_t cap) {
     if (!buf || !len || !out || cap < 16) return 0;
     out[0] = 0;
     size_t i = 0;
     while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
-    if (i >= len || buf[i] != '{') return 0;
+    if (i >= len || (buf[i] != '{' && buf[i] != '[')) return 0;
 
     cJSON* root = cJSON_ParseWithLength(buf, len);
-    if (!root || !cJSON_IsObject(root)) {
-        cJSON_Delete(root);
-        return 0;
-    }
+    if (!root) return 0;
 
-    cJSON* links = cJSON_GetObjectItemCaseSensitive(root, "links");
-    if (!links || !cJSON_IsArray(links)) {
-        links = NULL;
-        for (cJSON* ch = root->child; ch; ch = ch->next) {
-            if (!cJSON_IsObject(ch)) continue;
-            cJSON* sub = cJSON_GetObjectItemCaseSensitive(ch, "links");
-            if (sub && cJSON_IsArray(sub)) {
-                links = sub;
-                break;
-            }
-        }
-    }
+    cJSON* links = json_find_links_array(root, 0);
 
     int found = 0;
     if (links && cJSON_IsArray(links)) {
