@@ -1,0 +1,53 @@
+---
+tags: [action-man, ps5, bitacora]
+actualizado: 2026-12-18
+---
+
+# Bitácora
+
+## 2026-12-18
+
+- Comparados el original y el fork de OdobGames. Se trabaja sobre el original.
+- Descarga fallida de las 15:55: el RAR no contenía ningún juego. La app borró el archivo y ocultó la
+  ficha (`103082`). No se ha cambiado nada en la consola.
+- Clonado v2.9.18, creada la rama `mods` y escrita esta documentación.
+- Comprobada la sintaxis de los `.mjs` y de `web/app.js`.
+- Descargado el SDK en `.deps/` y compilada la v2.9.18 sin cambios. Sin probar en consola.
+
+- Apagados la autoactualización y el envío de registros; versión `2.9.18-mods`. Compila y los
+  ejecutables ya no contienen las direcciones de ntfy ni de los releases. Sin probar en consola.
+- El dueño decidió dejar como está el acceso al servicio desde la red local.
+- Los cambios personales no van en un PR: ver `antes-de-un-pr.md`.
+- Copiada `2.9.18-mods` a `/data/homebrew/PPSA99422` (`eboot.bin`, `switchd.elf`, `updater.elf`).
+  Antes estaba el ZIP oficial exacto, guardado en `.deps/official/`. 
+- Probada `2.9.18-mods`: arranca, reemplaza al servicio oficial, carga el catálogo, no envía registros
+  ni consulta actualizaciones. Sin probar una descarga.
+- Creada la skill `ps5-ref` y el diseño de `destino-de-descarga.md`.
+- Programada la selección de disco. Pasa 30 comprobaciones en el PC y compila para PS5.
+- Copiada `2.9.18-mods.2` a la consola. Descarga al USB probada: juego en `/mnt/usb0/games`, comprimido borrado, sin restos.
+- `2.9.18-mods.3`, instalada; movió bien el DLC: los DLC con `[v0]` iban a `roms` (fallo del original); ahora el número del título decide.
+  Al arrancar, mueve a `updates` los que quedaron mal. El mensaje final dice la carpeta real.
+- `2.9.18-mods.4`, probada en la consola (descarga, borrado desde Library): Library muestra el disco de cada juego, actualización y DLC.
+  Si la única pista del nombre es `[v0]` y el botón dice DLC, va a `updates`.
+- Decidido: no cambiar la limpieza del original (al arrancar borra los comprimidos de `roms` y `updates` internas)
+  ni el flujo de descargas interrumpidas.
+- `2.9.18-mods.5`, incluida en la `mods.6`: textos mal codificados corregidos; doble toque de X ya no elige disco; un mismo enlace
+  no se descarga dos veces a la vez; Downloads muestra el disco y limpia terminadas con R1; Library indica si cada
+  juego tiene actualización o DLC, y avisa si falta el juego.
+- `2.9.18-mods.6`, incluida en la `mods.7`: Library muestra la versión de la actualización y marca las repetidas.
+- También en la `mods.6`: aviso al descargar algo que ya tienes, con "Download and replace" y "Keep both". Solo reemplaza
+  archivos que bajó la app para esa ficha, con el mismo número de título y que no sean más nuevos.
+- `2.9.18-mods.7`, probada en la consola (arranque y descarga al USB; el reemplazo no): al reemplazar, borra primero el viejo para usar su espacio, en cuanto llegan datos válidos del nuevo.
+  También reconoce versiones escritas como `[196608]`.
+- `2.9.18-mods.8`, copiada a la consola, sin abrir: reconoce juegos, actualizaciones y DLC leyendo el número de título dentro del archivo, aunque
+  estén renombrados o copiados por FTP. Lo usan Library y el aviso de "ya lo tienes". Si solo coincide el nombre, avisa y no borra.
+  Library muestra el nombre real junto al del archivo.
+- `2.9.18-mods.9`, copiada a `/data/homebrew/PPSA99422` y arrancada en la consola (reemplazó al servicio `mods.8` sin errores; catálogo cargado con 12192 juegos): lee el nombre y el número dentro del `.nsp`, `.nsz` o `.xci` con el `prod.keys` de la consola, sin
+  depender de EglantinePS5. Probado en el PC con archivos de ejemplo cifrados; falta comprobar un juego real en Library desde la consola.
+
+## Pendiente
+
+- [x] Completar el SDK en `.deps/` y compilar la v2.9.18 sin cambios
+- [x] Abrir `2.9.18-mods` en la consola y revisar los registros
+- [ ] Comprobar un juego real en Library con `2.9.18-mods.9` (copiada y arrancada en la consola)
+- [ ] Ver `roadmap.md`

@@ -1,0 +1,403 @@
+"""End-to-end check of the download destinations. Started by test-drives.sh."""
+import ctypes, http.server, io, json, os, struct, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, zipfile, zlib
+from pathlib import Path
+
+B = Path(sys.argv[1])
+MNT, DATA = B / "mnt", B / "data"
+GAMES, UPD = DATA / "egl/roms", DATA / "egl/updates"
+USB, EXT = MNT / "usb0", MNT / "ext1"
+MB = 1 << 20
+
+
+def rom(tag, mb=3):
+    return b"PFS0" + tag.encode() + os.urandom(mb * MB)
+
+
+def nsp(title, tag="x"):
+    """A package as dumps make them: the ticket's name starts with the title id."""
+    names = [f"{title.lower()}0000000000000010.cert", f"{title.lower()}0000000000000010.tik", "0" * 32 + ".nca"]
+    s = b"".join(n.encode() + b"\0" for n in names)
+    off = [0, len(names[0]) + 1, len(names[0]) + len(names[1]) + 2]
+    return b"PFS0" + struct.pack("<III", 3, len(s), 0) + b"".join(struct.pack("<QQII", 0, 0, o, 0) for o in off) + s + tag.encode() * 4096
+
+
+SSL = ctypes.CDLL("libcrypto.so.3")
+for fn in ("EVP_CIPHER_CTX_new", "EVP_aes_128_xts", "EVP_aes_128_ctr", "EVP_aes_128_ecb"):
+    getattr(SSL, fn).restype = ctypes.c_void_p
+
+
+def aes(mode, key, data, iv=None):
+    """Encrypts with the system's OpenSSL."""
+    c, n = ctypes.c_void_p(SSL.EVP_CIPHER_CTX_new()), ctypes.c_int()
+    out = ctypes.create_string_buffer(len(data) + 32)
+    assert SSL.EVP_EncryptInit_ex(c, ctypes.c_void_p(getattr(SSL, "EVP_aes_128_" + mode)()), None, key, iv) == 1
+    SSL.EVP_CIPHER_CTX_set_padding(c, 0)
+    assert SSL.EVP_EncryptUpdate(c, out, ctypes.byref(n), data, len(data)) == 1 and n.value == len(data)
+    SSL.EVP_CIPHER_CTX_free(c)
+    return out.raw[:len(data)]
+
+
+# made-up keys
+HEADER_KEY, AREA_KEY, TITLE_KEK = bytes(range(32)), bytes(range(40, 56)), bytes(range(60, 76))
+KEYS = f"header_key = {HEADER_KEY.hex()}\nkey_area_key_application_04={AREA_KEY.hex()}\ntitlekek_04 = {TITLE_KEK.hex()}\nbad\nheader_kek = zz\n"
+
+
+def container(files, magic=b"PFS0"):
+    entry = 0x40 if magic == b"HFS0" else 0x18
+    names, table, data = b"", b"", b""
+    for name, body in files:
+        table += struct.pack("<QQI", len(data), len(body), len(names)).ljust(entry, b"\0")
+        names += name.encode() + b"\0"
+        data += body
+    return magic + struct.pack("<III", len(files), len(names), 0) + table + names + data
+
+
+def nca(kind, fs, romfs, rights=None, title_key=bytes(16)):
+    """One encrypted NCA: kind 1 = meta, 2 = control."""
+    start, skip = 0xC00, 0x200
+    body = (bytes(skip) + fs).ljust(-(-(skip + len(fs)) // 0x200) * 0x200, b"\0")
+    key = title_key if rights else bytes(range(80, 96))
+    h = bytearray(0xC00)
+    h[0x200:0x208] = b"NCA3" + bytes([0, kind, 2, 0])
+    h[0x220] = 5
+    if rights:
+        h[0x230:0x240] = bytes.fromhex(rights)
+    h[0x240:0x248] = struct.pack("<II", start // 0x200, (start + len(body)) // 0x200)
+    h[0x320:0x330] = aes("ecb", AREA_KEY, key)
+    f = bytearray(0x200)
+    f[0:5] = bytes([2, 0, 0 if romfs else 1, 3 if romfs else 2, 3])
+    if romfs:
+        f[8:12], f[0x14:0x18] = b"IVFC", struct.pack("<I", 7)
+        f[0x18 + 5 * 0x18:0x18 + 5 * 0x18 + 16] = struct.pack("<QQ", skip, len(fs))
+    else:
+        f[0x28:0x30] = struct.pack("<II", 0x1000, 2)
+        f[0x40:0x50] = struct.pack("<QQ", skip, len(fs))
+    f[0x140:0x148] = bytes(range(1, 9))
+    h[0x400:0x600] = f
+    enc = b"".join(aes("xts", HEADER_KEY, bytes(h[i * 0x200:i * 0x200 + 0x200]), i.to_bytes(16, "big")) for i in range(6))
+    return enc + aes("ctr", key, body, bytes(range(8, 0, -1)) + (start >> 4).to_bytes(8, "big"))
+
+
+def control(names, packed=False, **kw):
+    langs = b"".join(n.ljust(0x200, b"\0") + b"Maker".ljust(0x100, b"\0") for n in names).ljust(0x3000, b"\0")
+    nacp = bytearray(0x4000)
+    if packed:
+        z = zlib.compressobj(wbits=-15)
+        raw = z.compress(langs) + z.flush()
+        langs = struct.pack("<H", len(raw)) + raw
+        nacp[0x3215] = 1
+    nacp[:len(langs)] = langs
+    icon = struct.pack("<IIQQII", 0, 0, 0, 4, 0xFFFFFFFF, 9) + b"icon_.dat\0\0\0"
+    meta = icon + struct.pack("<IIQQII", 0, 0, 0x10, 0x4000, 0xFFFFFFFF, 12) + b"control.nacp"
+    head = struct.pack("<10Q", 0x50, 0, 0, 0, 0, 0, 0, 0x50, len(meta), 0x100)
+    return nca(2, (head + meta).ljust(0x100, b"\0") + bytes(16) + bytes(nacp), True, **kw)
+
+
+def meta(name):
+    return nca(1, container([(name + ".cnmt", b"x" * 32)]), False)
+
+
+def sh(*c):
+    subprocess.run(c, check=True)
+
+
+def mount(p, mb=60):
+    sh("mount", "-t", "tmpfs", "-o", f"size={mb}m", "tmpfs", str(p))
+
+
+FILES = {"/one.nsp": rom("one"), "/two.nsp": rom("two"), "/patch.nsp": rom("patch"), "/slow.nsp": rom("slow", 8)}
+z = io.BytesIO()
+with zipfile.ZipFile(z, "w") as f:
+    f.writestr("Pack/Base/Homebrew.nsp", FILES["/one.nsp"])
+    f.writestr("Pack/Update/Homebrew update.nsp", FILES["/patch.nsp"])
+NEWDLC = "DEMO [NEWDLC][0100A250097F1022][v0] SITE.COM.nsp"
+BASE = "DEMO [0100A250097F0000][v0].nsp"
+OLDDLC = "OLD [0100A25009701001][v0].nsp"
+FILES["/dlc"] = rom("dlc")
+FILES["/pack.zip"] = z.getvalue()
+z = io.BytesIO()
+with zipfile.ZipFile(z, "w") as f:
+    f.writestr("Big.nsp", rom("big", 35))
+FILES["/big.zip"] = z.getvalue()
+
+
+class Web(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        data, start = FILES.get(self.path), 0
+        if data is None:
+            return self.send_error(404)
+        if self.headers.get("Range"):
+            start = int(self.headers["Range"].split("=")[1].split("-")[0])
+        self.send_response(206 if start else 200)
+        if start:
+            self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+        self.send_header("Content-Length", str(len(data) - start))
+        self.end_headers()
+        try:
+            for i in range(start, len(data), 256 * 1024):
+                self.wfile.write(data[i:i + 256 * 1024])
+                if "slow" in self.path:
+                    time.sleep(0.1)
+        except OSError:
+            pass
+
+    def log_message(self, *a):
+        pass
+
+
+def api(path, body=None):
+    req = urllib.request.Request(f"http://127.0.0.1:34999{path}", json.dumps(body).encode() if body is not None else None)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, json.load(e)
+
+
+def start():
+    p = subprocess.Popen([str(B / "switchd")], stderr=open(B / "asan.log", "a"), env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})
+    for _ in range(100):
+        try:
+            api("/api/status")
+            return p
+        except OSError:
+            time.sleep(0.1)
+    sys.exit("service did not start: " + (B / "asan.log").read_text())
+
+
+def job(wp, name, kind="game", wait=True, **kw):
+    code, r = api("/api/download", {"wpId": wp, "title": f"T{wp}", "url": f"http://127.0.0.1:8099/{name}", "host": "direct",
+                                    "kind": kind, "filename": name, **kw})
+    if code != 200 or not wait:
+        return r
+    return finish(r["id"])
+
+
+def finish(i):
+    for _ in range(300):
+        j = next(x for x in api("/api/jobs")[1]["jobs"] if x["id"] == i)
+        if j["state"] in ("done", "failed", "cancelled"):
+            return j
+        time.sleep(0.1)
+    sys.exit("job did not finish")
+
+
+def check(name, ok, info=""):
+    print(("ok   " if ok else "FAIL ") + name, "" if ok else info)
+    if not ok:
+        check.bad += 1
+
+
+check.bad = 0
+
+sh("ip", "link", "set", "lo", "up")
+threading.Thread(target=http.server.ThreadingHTTPServer(("127.0.0.1", 8099), Web).serve_forever, daemon=True).start()
+mount(USB)
+mount(EXT)
+# things the user already has on the USB drive: they must survive everything
+mine = {USB / "private.rar": b"a", USB / "games/private.zip": b"b", USB / "games/Update/own [v65536].nsp": b"c", USB / "games/own.nsp": b"d"}
+for p, c in mine.items():
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(c)
+(USB / ".actionman").mkdir()
+(USB / ".actionman/job7.part").write_bytes(b"old")
+svc = start()
+
+check("stale temporary file swept at start", not (USB / ".actionman/job7.part").exists())
+c, d = api("/api/drives")
+check("only connected drives listed", [x["key"] for x in d["drives"]] == ["data", "usb0", "ext1"], d)
+check("console storage is the first default", d["default"] == "data")
+check("free space reported", d["drives"][1]["free"] > 50 * MB, d)
+check("unplugged default refused", api("/api/drives", {"default": "usb1"})[0] == 409)
+check("made-up default refused", api("/api/drives", {"default": "../etc"})[0] == 400)
+check("default saved", api("/api/drives", {"default": "usb0"})[1]["default"] == "usb0")
+
+(USB / ".actionman/job1.part").write_bytes(b"PFS0" + b"\x00" * MB)
+j = job(1, "one.nsp", drive="usb0")
+check("leftover part is not resumed", j["state"] == "done" and (USB / "games/one.nsp").read_bytes() == FILES["/one.nsp"], j)
+j = job(2, "pack.zip")
+check("archive without a drive uses the default", j["state"] == "done" and (USB / "games/Homebrew.nsp").read_bytes() == FILES["/one.nsp"], j)
+check("message names both folders", j["message"] == f"Saved in {USB}/games and {UPD}", j)
+check("its update goes to console storage", (UPD / "Homebrew update.nsp").read_bytes() == FILES["/patch.nsp"])
+check("user files on the USB drive survive an unpack", all(p.exists() for p in mine))
+check("temporary folder is empty", not any((USB / ".actionman").iterdir()))
+j = job(3, "two.nsp", drive="ext1")
+check("M.2 download", j["state"] == "done" and (EXT / "eglantineps5/roms/two.nsp").exists() and "Game files" in j["message"], j)
+j = job(4, "patch.nsp", kind="update", drive="usb0")
+check("update ignores the chosen drive", j["state"] == "done" and (UPD / "patch.nsp").exists(), j)
+j = job(5, "two.nsp", drive="data")
+check("console storage still works", j["state"] == "done" and (GAMES / "two.nsp").exists(), j)
+j = job(9, "dlc", kind="dlc", drive="usb0", filename=NEWDLC)
+check("v0 DLC goes to updates", j["state"] == "done" and (UPD / NEWDLC).exists() and not (GAMES / NEWDLC).exists(), j)
+check("message names the updates folder", j["message"] == f"Saved in {UPD}", j)
+j = job(10, "dlc", drive="usb0", filename=BASE)
+check("v0 base game stays a game", j["message"] == f"Saved in {USB}/games" and (USB / "games" / BASE).exists(), j)
+for n, (kind, name, upd) in enumerate([("dlc", "Demo NEWDLC [v0].nsp", 1), ("game", "Demo Alpha [v0].nsp", 0),
+                                       ("update", "Demo Beta [v0].nsp", 0), ("dlc", "Demo Gamma Base [v0].nsp", 0),
+                                       ("dlc", "Demo Delta [0100A250097F0000][v0].nsp", 0), ("update", "Demo Eps.nsp", 1)]):
+    j = job(20 + n, "dlc", kind=kind, drive="data", filename=name)
+    check(f"{kind} button, {name}", j["message"] == f"Saved in {UPD if upd else GAMES}", j)
+check("unknown drive refused", "unknown drive" in str(job(6, "one.nsp", drive="../../x")))
+check("unplugged drive refused", "not connected" in str(job(6, "one.nsp", drive="usb1")))
+j = job(6, "big.zip", drive="usb0")
+check("archive that cannot be unpacked is refused early", j["state"] == "failed" and "space" in j["error"] and j["got"] < MB, j)
+
+A1, A2, A3 = "Old name [0100C0DE00000000][v0].nsp", "New name [0100C0DE00000000][v0].nsp", "Third [0100C0DE00000000][v0].nsp"
+job(40, "dlc", drive="data", filename=A1)
+job(40, "dlc", kind="update", filename="U [0100C0DE00000800][v131072].nsp")
+d = api("/api/drives?wp=40&kind=game")[1]
+check("existing game is reported", [(x["name"], x["drive"]) for x in d["existing"]] == [(A1, "Console storage")] and d["canReplace"], d)
+check("update and DLC are reported apart", len(api("/api/drives?wp=40&kind=update")[1]["existing"]) == 1 and not api("/api/drives?wp=40&kind=dlc")[1]["existing"])
+check("nothing reported for a new title", api("/api/drives?wp=41&kind=game")[1]["existing"] == [])
+(GAMES / "Mine [0100C0DE00000000][v0].nsp").write_bytes(b"x")
+j = job(40, "dlc", drive="usb0", filename=A2)
+check("without replace both stay", (GAMES / A1).exists() and (USB / "games" / A2).exists(), j)
+kept = lambda: (GAMES / A1).exists() and (USB / "games" / A2).exists()
+j = job(40, "gone.zip", drive="usb0", replace=True)
+check("a dead link keeps the old files", j["state"] == "failed" and kept(), j)
+FILES["/page.zip"] = b"<html><body>blocked</body></html>" * 40
+j = job(40, "page.zip", drive="usb0", replace=True)
+check("a web page instead of the file keeps the old files", j["state"] == "failed" and kept(), j)
+j = job(40, "dlc", drive="usb0", filename=A3, replace=True)
+check("replace deletes the old copies on every drive", "old file replaced" in j["message"] and (USB / "games" / A3).exists() and not (GAMES / A1).exists() and not (USB / "games" / A2).exists(), j)
+check("replace keeps the update", (UPD / "U [0100C0DE00000800][v131072].nsp").exists())
+check("replace also takes a copied file with the same title id", not (GAMES / "Mine [0100C0DE00000000][v0].nsp").exists())
+j = job(40, "dlc", drive="usb0", filename=A3, replace=True)
+check("replacing with the same name keeps the new file", (USB / "games" / A3).read_bytes() == FILES["/dlc"], j)
+job(40, "dlc", kind="update", filename="U [0100C0DE00000800][v65536].nsp", replace=True)
+check("a newer update is not replaced by an older one", (UPD / "U [0100C0DE00000800][v131072].nsp").exists())
+job(40, "dlc", kind="update", filename="U [0100C0DE00000800][v196608].nsp", replace=True)
+check("older updates are replaced", sorted(p.name for p in UPD.glob("U *")) == ["U [0100C0DE00000800][v196608].nsp"])
+job(40, "dlc", kind="dlc", filename="D1 [0100C0DE00001001][v0].nsp")
+job(40, "dlc", kind="dlc", filename="D2 [0100C0DE00001002][v0].nsp", replace=True)
+check("a different DLC is not replaced", len(list(UPD.glob("D? *"))) == 2)
+# files copied by hand (FTP), with names that say nothing
+G, DL = "0100FACE00000000", "0100FACE00001001"
+(USB / "games/juego1.nsp").write_bytes(nsp(G))
+(UPD / "cosa.nsp").write_bytes(nsp(DL))
+(GAMES / "weird.nsp").write_bytes(b"PFS0" + b"\xff" * 100)
+(GAMES / "short.nsp").write_bytes(b"PF")
+ids = {x["name"]: x["titleId"] for x in api("/api/library")[1]["files"]}
+check("title id is read from inside a renamed file", ids["juego1.nsp"] == G.lower() and ids["cosa.nsp"] == DL.lower(), ids)
+check("broken files have no title id", ids["weird.nsp"] == ids["short.nsp"] == "0" * 16, ids)
+have = lambda wp, kind, id="0", title="": (lambda d: ([x["name"] for x in d["existing"]], d["canReplace"], d["byName"]))(api(f"/api/drives?wp={wp}&kind={kind}&id={id}&title={urllib.parse.quote(title)}")[1])
+names = lambda: {x["name"]: x.get("title", "") for x in api("/api/library")[1]["files"]}
+(UPD / f"Good Name [{G[:-3]}800][v65536].nsp").write_bytes(b"PFS0")
+t = names()
+check("a renamed file borrows the name of another file of the game", t["juego1.nsp"] == t["cosa.nsp"] == "Good Name", t)
+check("a clear file name is left alone", not t[f"Good Name [{G[:-3]}800][v65536].nsp"] and not t["weird.nsp"], t)
+(UPD / f"Good Name [{G[:-3]}800][v65536].nsp").unlink()
+check("a copied game is found by title id", have(60, "game", G) == (["juego1.nsp"], True, False), have(60, "game", G))
+check("a copied DLC is found by its full id only", have(60, "dlc", DL)[0] == ["cosa.nsp"] and have(60, "dlc", "0100FACE00001002")[0] == [])
+(USB / "games/Pokemon Demo [0100FACF00000000][v0][US] SITE.COM.nsp").write_bytes(b"PFS0")
+found = have(61, "game", title="Pok\u00e9mon\u2122 Demo Switch 2 NSP")
+check("without an id the name only warns", found[0] == ["Pokemon Demo [0100FACF00000000][v0][US] SITE.COM.nsp"] and found[1:] == (False, True), found)
+check("a similar name is another game", have(61, "game", title="Pokemon Demo 2")[0] == [], have(61, "game", title="Pokemon Demo 2"))
+h = 2166136261
+for c in b"juego1.nsp":
+    h = (h ^ c) * 16777619 & 0xFFFFFFFF
+(DATA / "egl/covers").mkdir()
+(DATA / f"egl/covers/{h:08x}.name").write_text("Real Name")
+check("the name EglantinePS5 read is used", have(62, "game", title="Real Name")[0] == ["juego1.nsp"], have(62, "game", title="Real Name"))
+t = names()
+check("Library shows the real name of file1 and of its DLC", t["juego1.nsp"] == t["cosa.nsp"] == "Real Name", t)
+FILES["/new"] = nsp(G, "y")
+j = job(61, "new", drive="usb0", filename="Pokemon Demo.nsp", replace=True)
+check("a name match is never deleted", (USB / "games/Pokemon Demo [0100FACF00000000][v0][US] SITE.COM.nsp").exists(), j)
+(USB / "games/Pokemon Demo.nsp").unlink()
+j = job(60, "new", drive="data", filename=f"New [{G}][v0].nsp", replace=True)
+check("the copied file is replaced by title id", j["state"] == "done" and not (USB / "games/juego1.nsp").exists() and (UPD / "cosa.nsp").exists(), j)
+(USB / "games/Pokemon Demo [0100FACF00000000][v0][US] SITE.COM.nsp").unlink()
+
+# names and ids read from inside, as an emulator does: no file name, no EglantinePS5
+E = "0100beef00000000"
+def put(where, name, data):
+    (where / name).write_bytes(data)
+inner = [("a.nca", control([b"", "Pok\u00e9mon\nDemo".encode()])), ("b.cnmt.nca", meta("Application_" + E))]
+put(USB / "games", "file1.nsp", container(inner))
+put(USB / "games", "file2.xci", (bytes(0x100) + b"HEAD" + bytes(0x2C) + struct.pack("<Q", 0x200)).ljust(0x200, b"\0")
+    + container([("update", b""), ("secure", container([("c.nca", control([b"Card Game"])), ("d.cnmt.nca", meta("Application_0100beef10000000"))], b"HFS0"))], b"HFS0"))
+RID, TKEY = "0100beef20000000" + "0" * 15 + "5", bytes(range(100, 116))
+tik = (struct.pack("<I", 0x10004).ljust(0x180, b"\0") + aes("ecb", TITLE_KEK, TKEY)).ljust(0x2C0, b"\0")
+put(USB / "games", "file3.nsp", container([("e.nca", control([b"Ticket Game"], True, rights=RID, title_key=TKEY)), (RID + ".tik", tik)]))
+put(UPD, "file4.nsp", container([("f.nca", b"junk" * 1000), ("g.cnmt.nca", meta("AddOnContent_0100beef00001001"))]))
+put(USB / "games", "file5.nsp", container([("h.nca", control([b"\xff\xfe\x01"]))]))
+put(USB / "games", "file6.nsp", container(inner)[:3000])
+lib2 = lambda: {x["name"]: (x["titleId"], x.get("title", "")) for x in api("/api/library")[1]["files"] if x["name"].startswith("file")}
+got = lib2()
+check("without prod.keys only the ticket says what it is", got["file1.nsp"] == ("0" * 16, "") and got["file3.nsp"] == ("0100beef20000000", ""), got)
+(DATA / "egl/keys").mkdir(exist_ok=True)
+(DATA / "egl/keys/prod.keys").write_text(KEYS)
+got = lib2()
+check("name and id of a renamed .nsp", got["file1.nsp"] == (E, "Pok\u00e9mon Demo"), got)
+check("name and id of a renamed .xci", got["file2.xci"] == ("0100beef10000000", "Card Game"), got)
+check("compressed names and ticket keys", got["file3.nsp"] == ("0100beef20000000", "Ticket Game"), got)
+check("a renamed DLC without a ticket takes its game's name", got["file4.nsp"] == ("0100beef00001001", "Pok\u00e9mon Demo"), got)
+check("damaged files keep their file name", got["file5.nsp"] == got["file6.nsp"] == ("0" * 16, ""), got)
+found = have(70, "game", title="Pokemon Demo Switch NSP")
+check("the notice uses the name inside the file", found == (["file1.nsp"], False, True), found)
+for p in [*(USB / "games").glob("file?.*"), UPD / "file4.nsp"]:
+    p.unlink()
+
+# space: only fits when the old file goes first
+room = int(next(x["free"] for x in api("/api/drives")[1]["drives"] if x["key"] == "usb0"))
+F = ["F%d [0100F17000000000][v0].nsp" % i for i in range(4)]
+FILES["/fit"], FILES["/huge"] = b"PFS0" + bytes(room - 4 * MB), b"PFS0" + bytes(room + 4 * MB)
+job(50, "fit", drive="usb0", filename=F[0])
+j = job(50, "huge", drive="usb0", filename=F[1], replace=True)
+check("nothing is deleted when the new file cannot fit anyway", j["state"] == "failed" and (USB / "games" / F[0]).exists(), j)
+j = job(50, "fit", drive="usb0", filename=F[2], replace=True)
+check("the old file makes room for the new one", j["state"] == "done" and "old file replaced" in j["message"] and [p.name for p in (USB / "games").glob("F? *")] == [F[2]], j)
+FILES["/bad.zip"] = b"PK\x03\x04" + b"x" * 5000
+j = job(50, "bad.zip", drive="usb0", replace=True)
+check("a broken archive says the old file is gone", j["state"] == "failed" and "old file was deleted" in j["error"] and not (USB / "games" / F[2]).exists(), j)
+z = io.BytesIO()
+with zipfile.ZipFile(z, "w") as f:
+    f.writestr(F[3], FILES["/one.nsp"])
+FILES["/f3.zip"] = z.getvalue()
+job(50, "one.nsp", drive="data", filename=F[0])
+j = job(50, "f3.zip", drive="usb0", replace=True)
+check("an archive replaces the old game", j["state"] == "done" and (USB / "games" / F[3]).exists() and not (GAMES / F[0]).exists(), j)
+job(40, "dlc", kind="update", filename="U [0100C0DE00000800][262144][UPD].nsp", replace=True)
+check("a version without the v is understood", sorted(p.name for p in UPD.glob("U *")) == ["U [0100C0DE00000800][262144][UPD].nsp"])
+check("replaced title is still installed", any(x["name"] == A3 for x in api("/api/library")[1]["files"]))
+
+lib = {(x["dir"], x["name"]): x["drive"] for x in api("/api/library")[1]["files"]}
+check("library lists every drive", lib.get(("usb0", "one.nsp")) == "USB drive 1" and ("ext1", "two.nsp") in lib and ("roms", "two.nsp") in lib, lib)
+check("library says where internal games and updates are", lib.get(("roms", "two.nsp")) == "Console storage" and lib.get(("updates", "patch.nsp")) == "Console storage", lib)
+check("library hides other files", not any("private" in n for _, n in lib))
+check("other files cannot be deleted", api("/api/library/delete", {"dir": "usb0", "name": "private.zip"})[0] == 400)
+check("path tricks refused", api("/api/library/delete", {"dir": "usb0", "name": "../private.rar"})[0] == 400)
+check("alias of roms refused", api("/api/library/delete", {"dir": "data", "name": "two.nsp"})[0] == 400)
+
+r = job(7, "slow.nsp", drive="usb0", wait=False)
+check("the same download is not started twice", job(7, "slow.nsp", drive="ext1", wait=False)["id"] == r["id"])
+api("/api/jobs/clear", {})
+left = api("/api/jobs")[1]["jobs"]
+check("clear keeps only the running download", [x["id"] for x in left] == [r["id"]] and left[0]["drive"] == "USB drive 1", left)
+check("clear keeps the files", (USB / "games/one.nsp").exists() and (UPD / "patch.nsp").exists())
+time.sleep(0.8)
+sh("umount", "-l", str(USB))
+j = finish(r["id"])
+check("unplugging mid-download fails cleanly", j["state"] == "failed", j)
+check("nothing written to the empty mount folder", not any(USB.iterdir()), list(USB.iterdir()))
+check("default is kept but refused while unplugged", "not connected" in str(job(8, "one.nsp")) and api("/api/drives")[1]["default"] == "usb0")
+before = api("/api/status")[1]["installed"]
+check("delete on another drive", api("/api/library/delete", {"dir": "ext1", "name": "two.nsp"})[0] == 200)
+check("games on the unplugged drive stay known", api("/api/status")[1]["installed"] == before - 1, (before, api("/api/status")[1]["installed"]))
+
+svc.terminate(); svc.wait()
+(GAMES / OLDDLC).write_bytes(b"x")
+mount(USB)
+for p, c in mine.items():
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(c)
+svc = start()
+check("user files untouched after a restart", all(p.exists() and p.read_bytes() == c for p, c in mine.items()))
+check("misplaced DLC is moved to updates at start", (UPD / OLDDLC).exists() and not (GAMES / OLDDLC).exists())
+check("default survives a restart", api("/api/drives")[1]["default"] == "usb0")
+svc.terminate(); svc.wait()
+asan = (B / "asan.log").read_text()
+check("no memory errors", "ERROR: AddressSanitizer" not in asan and "runtime error" not in asan, asan[:1500])
+print("\n" + ("ALL OK" if not check.bad else f"{check.bad} FAILED"), "- log:", DATA / "switchstore/service.log")
+sys.exit(bool(check.bad))

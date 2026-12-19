@@ -36,7 +36,7 @@
 #include "audio.h"
 #include "brand_am.h"
 
-#define APP_VERSION "2.9.18"
+#define APP_VERSION "2.9.18-mods.9" /* NO-PR: must match SVC_VERSION */
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is

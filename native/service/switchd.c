@@ -39,7 +39,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.18"
+#define SVC_VERSION "2.9.18-mods.9" /* NO-PR: differs from the official build so the app replaces a running official service */
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -6139,6 +6139,7 @@ static void update_pending_save(void) {
 static void update_pending_clear(void) { unlink(UPDATE_PENDING_FILE); }
 
 static int update_restore_pending(void) {
+    return 0; /* NO-PR: personal build, never offer official releases */
     size_t cap = UPDATE_NOTES_MAX + 4096;
     char* buf = (char*)malloc(cap);
     if (!buf) return 0;
@@ -6539,6 +6540,9 @@ static void update_fail_soft(const char* detail, const char* user_msg) {
 }
 
 static int update_check_run(void) {
+    /* NO-PR: personal build, an official release would overwrite it */
+    update_set_state("uptodate", SVC_VERSION, "Updates disabled");
+    return 0;
     if (__sync_lock_test_and_set(&g_upd_running, 1)) return -2;
     mkdir_p(DATA_ROOT);
     mkdir_p(UPDATE_DIR);
@@ -7245,6 +7249,8 @@ static int diag_upload_file(const char* local, const char* filename, const char*
 }
 
 static void diag_upload_now(const char* reason_in) {
+    (void)reason_in;
+    return; /* NO-PR: personal build, logs stay on the console */
     const char* reason = (reason_in && *reason_in) ? reason_in : "api";
     if (__sync_lock_test_and_set(&g_diag_busy, 1)) return;
     long long now = now_ms();
