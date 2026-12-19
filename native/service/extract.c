@@ -107,7 +107,8 @@ static void parse_version_tags(const char* s, int* seen, int* nonzero) {
     }
 }
 
-/* Last 12 bits of a 16-hex-digit Switch title id: 0x000 base, 0x800 update. */
+/* Last 12 bits of a 16-hex-digit Switch title id: 0x000 base, 0x800 update,
+   anything else DLC. Returns 1 for base, 2 for update or DLC. */
 static int parse_tid_kind(const char* s) {
     if (!s) return 0;
     int state = 0;
@@ -125,7 +126,7 @@ static int parse_tid_kind(const char* s) {
         if (n == 16 && before_ok && after_ok) {
             int v = (hex_val((unsigned char)p[13]) << 8) | (hex_val((unsigned char)p[14]) << 4) |
                     hex_val((unsigned char)p[15]);
-            if (v == 0x800) return 2;
+            if (v == 0x800 || (v && p[0] == '0' && p[1] == '1')) return 2;
             if (v == 0x000) state = 1;
         }
         p = q - 1;
@@ -185,16 +186,21 @@ int rom_path_classify(const char* path) {
        already said otherwise above). */
     if (ends_ci(fname, ".nup")) return 0;
 
-    /* 4. Version tag: [v0] is a base dump; any non-zero version is an update. */
+    /* 4. Version tag and title id. Any non-zero version is an update. [v0] alone
+       is a base dump, but DLC is v0 too, so the title id decides first. */
     int ver_seen = 0, ver_nonzero = 0;
     parse_version_tags(fname, &ver_seen, &ver_nonzero);
-    if (ver_seen) return ver_nonzero ? 1 : 0;
-
-    /* 5. Title id: ...800 = update, ...000 = base. */
     int tid = parse_tid_kind(fname);
-    if (tid == 2) return 1;
+    if (ver_nonzero || tid == 2) return 1;
     if (tid == 1) return 0;
-    return -1;
+    return ver_seen ? -2 : -1; /* -2: [v0] is the only hint */
+}
+
+int rom_goes_to_updates(const char* path, const char* kind) {
+    int cls = rom_path_classify(path);
+    if (cls >= 0) return cls;
+    int dlc = !strcmp(kind, "dlc");
+    return cls == -2 ? dlc : dlc || !strcmp(kind, "update");
 }
 
 static struct archive* open_archive(const char* path, const char* pw) {
@@ -260,9 +266,8 @@ static int run_extract(struct archive* a, extract_req_t* req, int* extracted, in
         /* Route by the archive's own folder structure/filename: a base-game
            folder (or unmarked game) -> dest_dir, an Update/DLC folder or
            update-named file -> update_dir. Ambiguous entries follow the job
-           kind (default_update). */
-        int cls = rom_path_classify(pathname);
-        int is_upd = cls >= 0 ? cls : (req->default_update ? 1 : 0);
+           kind. */
+        int is_upd = rom_goes_to_updates(pathname, req->kind);
         const char* tdir = req->dest_dir;
         if (is_upd && req->update_dir && req->update_dir[0]) tdir = req->update_dir;
         mkdir_p(tdir);
@@ -322,6 +327,8 @@ static int run_extract(struct archive* a, extract_req_t* req, int* extracted, in
         }
         (*extracted)++;
         slog("extract: wrote %s (%lld bytes)", dest, written);
+        if (is_upd) req->wrote_updates++;
+        else req->wrote_games++;
     }
     last_err_rc = rc;
     if (skipped > skip_logged)

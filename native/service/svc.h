@@ -63,16 +63,20 @@ void cookies_apply_browser(void* curl_handle, const char* url);
 /* Classify an archive entry path (folders + filename) or a ROM filename:
    1 = update/DLC, 0 = game/base, -1 = no signal (caller decides by job kind). */
 int rom_path_classify(const char* path);
+/* 1 when a downloaded file belongs in updates/: its name decides, then the
+   kind of the download option. */
+int rom_goes_to_updates(const char* path, const char* kind);
 
 /* Archive extraction (libarchive): returns 0 on success. */
 typedef struct {
     const char* archive_path;
     const char* dest_dir;      /* games folder */
     const char* update_dir;    /* updates/DLC folder; NULL -> dest_dir */
-    int default_update;        /* used when an entry has no path/name signal */
+    const char* kind;          /* download option: "game", "update" or "dlc" */
     volatile int* cancel;
     volatile long long* done_bytes;
     volatile long long* total_bytes;
+    int wrote_games, wrote_updates; /* out: files saved in each folder */
     char err[256];
 } extract_req_t;
 int extract_archive(extract_req_t* req);

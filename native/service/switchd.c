@@ -14,6 +14,8 @@
 #include "svc.h"
 #include "vendor/cjson/cJSON.h"
 #include "sharezip.h"
+#include "drives.h"
+#include "nca.h"
 #include <ctype.h>
 #include "ca.h"
 #include <curl/curl.h>
@@ -2240,12 +2242,23 @@ static int is_installed(int wp_id) {
    the Library tab count stay honest. Lines without a mapping (library.tsv from
    older builds) are left alone - they were never mapped. */
 
+/* Games saved on another drive use the drive key ("usb0", "ext1") as token. */
 static const char* lib_dir_token(const char* dest_dir) {
-    return strcmp(dest_dir, EGL_UPD) == 0 ? "updates" : "roms";
+    if (!strcmp(dest_dir, EGL_UPD)) return "updates";
+    for (int i = 1; i < DRIVE_COUNT; i++) {
+        drive_t d;
+        if (drive_from_key(DRIVE_KEYS[i], &d) == 0 && !strcmp(dest_dir, d.games)) return DRIVE_KEYS[i];
+    }
+    return "roms";
 }
 
-static const char* lib_dir_path(const char* token) {
-    return strcmp(token, "updates") == 0 ? EGL_UPD : EGL_ROMS;
+/* Folder and drive of a library token; -1 when the token is unknown. */
+static int lib_dir_resolve(const char* token, char* dir, size_t cap, drive_t* d) {
+    int internal = !strcmp(token, "roms") || !strcmp(token, "updates");
+    if (!internal && !strcmp(token, "data")) return -1;
+    if (drive_from_key(internal ? "data" : token, d) != 0) return -1;
+    snprintf(dir, cap, "%s", !strcmp(token, "updates") ? EGL_UPD : d->games);
+    return 0;
 }
 
 static int lib_scan_names(const char* dir, char (*out)[200], int max) {
@@ -2380,7 +2393,9 @@ static void lib_after_delete(const char* token, const char* name) {
                 if (tl >= sizeof dtoken) continue;
                 memcpy(dtoken, t1 + 1, tl);
                 dtoken[tl] = 0;
-                if (strcmp(dtoken, "roms") && strcmp(dtoken, "updates")) continue;
+                char ddir[128];
+                drive_t drv;
+                if (lib_dir_resolve(dtoken, ddir, sizeof ddir, &drv) != 0) continue;
                 char* fn = t2 + 1;
                 size_t fl = strlen(fn);
                 while (fl && (fn[fl - 1] == '\n' || fn[fl - 1] == '\r')) fn[--fl] = 0;
@@ -2391,9 +2406,10 @@ static void lib_after_delete(const char* token, const char* name) {
                 if (!seen && n_mapped < ID_MAX) mapped[n_mapped++] = id;
                 if (!strcmp(dtoken, token) && !strcmp(fn, name)) continue;
                 char p[700];
-                snprintf(p, sizeof p, "%s/%s", lib_dir_path(dtoken), fn);
+                snprintf(p, sizeof p, "%s/%s", ddir, fn);
                 struct stat st;
-                if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+                /* an unplugged drive still has its games: keep those entries */
+                if (drive_online(&drv) && (stat(p, &st) != 0 || !S_ISREG(st.st_mode))) continue;
                 fprintf(out, "%d\t%s\t%s\n", id, dtoken, fn);
                 seen = 0;
                 for (int i = 0; i < n_alive; i++)
@@ -2437,6 +2453,326 @@ static void lib_after_delete(const char* token, const char* name) {
     free(mapped);
     free(alive);
     load_library();
+}
+
+/* ---- files a catalogue entry already has ------------------------------------ */
+
+/* Held while a job maps its files and while one is deleted: both rewrite LIB_FILES. */
+static pthread_mutex_t g_libmap_lock = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    char token[16], name[200], label[32];
+    long long mtime, size;
+    unsigned long long id; /* title id, 0 when unknown */
+    char title[200];       /* name inside the file, "" when unknown */
+} lib_ref_t;
+
+/* First 16-digit id starting with 01 in a file name, 0 when there is none. */
+static unsigned long long title_id(const char* name) {
+    static const char HEX[] = "0123456789abcdefABCDEF";
+    for (const char* p = name; *p;) {
+        size_t n = strspn(p, HEX);
+        if (n == 16 && p[0] == '0' && p[1] == '1') {
+            char hex[17];
+            memcpy(hex, p, 16);
+            hex[16] = 0;
+            return strtoull(hex, NULL, 16);
+        }
+        p += n ? n : 1;
+    }
+    return 0;
+}
+
+/* Title id (0 = unknown) and real name ("" = unknown) of a game file: from its
+   content, else the id in its name. Library asks for the whole list every few
+   seconds, so each file is opened only once. */
+static unsigned long long file_identify(const char* path, const char* name, const struct stat* st, char title[200]) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static struct { unsigned long long key, id; char title[200]; } seen[512];
+    static const char KEYS[] = EGL_ROOT "/keys/prod.keys";
+    struct stat ks;
+    unsigned long long key = 14695981039346656037ULL;
+    for (const char* p = path; *p; p++) key = (key ^ (unsigned char)*p) * 1099511628211ULL;
+    key = (key ^ (unsigned long long)st->st_size) * 1099511628211ULL;
+    key = (key ^ (unsigned long long)st->st_mtime) * 1099511628211ULL;
+    /* read again when the keys arrive or change */
+    key = (key ^ (stat(KEYS, &ks) == 0 ? (unsigned long long)ks.st_mtime : 0)) * 1099511628211ULL;
+    unsigned long long id = 0;
+    pthread_mutex_lock(&lock);
+    int hit = seen[key % 512].key == key;
+    if (hit) {
+        id = seen[key % 512].id;
+        memcpy(title, seen[key % 512].title, 200);
+    }
+    pthread_mutex_unlock(&lock);
+    if (!hit) {
+        nca_identify(path, KEYS, &id, title, 200);
+        pthread_mutex_lock(&lock);
+        seen[key % 512].key = key;
+        seen[key % 512].id = id;
+        memset(seen[key % 512].title, 0, 200);
+        snprintf(seen[key % 512].title, 200, "%s", title);
+        pthread_mutex_unlock(&lock);
+    }
+    return id ? id : title_id(name);
+}
+
+/* Version in a "[v65536]" or "[65536]" tag, -1 when the name has none. */
+static long title_version(const char* name) {
+    for (const char* p = strchr(name, '['); p; p = strchr(p + 1, '[')) {
+        int tagged = p[1] == 'v' || p[1] == 'V';
+        const char* s = p + 1 + tagged;
+        if (*s < '0' || *s > '9') continue;
+        char* end;
+        long long v = strtoll(s, &end, 10);
+        if (*end != ']' || v > 0xFFFFFFFFLL) continue;
+        if (tagged || (v && v % 65536 == 0)) return (long)v;
+    }
+    return -1;
+}
+
+/* The old file is newer than the download; unknown versions are not compared. */
+static int title_is_newer(const char* old, long new_version) {
+    return new_version >= 0 && title_version(old) > new_version;
+}
+
+/* Files this app saved for wp_id that are on a connected drive now. */
+static int lib_refs(int wp_id, lib_ref_t* out, int max) {
+    FILE* f = wp_id > 0 ? fopen(LIB_FILES, "r") : NULL;
+    if (!f) return 0;
+    int n = 0;
+    char line[600];
+    while (n < max && fgets(line, sizeof line, f)) {
+        if (atoi(line) != wp_id) continue;
+        line[strcspn(line, "\r\n")] = 0;
+        char* t1 = strchr(line, '\t');
+        char* t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+        if (!t2 || !t2[1] || strchr(t2 + 1, '/')) continue;
+        *t2 = 0;
+        char dir[128], p[700];
+        drive_t d;
+        if (lib_dir_resolve(t1 + 1, dir, sizeof dir, &d) != 0 || !drive_online(&d)) continue;
+        snprintf(p, sizeof p, "%s/%s", dir, t2 + 1);
+        struct stat st;
+        if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        lib_ref_t* r = &out[n++];
+        snprintf(r->token, sizeof r->token, "%s", t1 + 1);
+        snprintf(r->name, sizeof r->name, "%s", t2 + 1);
+        snprintf(r->label, sizeof r->label, "%s", d.label);
+        r->mtime = (long long)st.st_mtime;
+        r->size = (long long)st.st_size;
+        r->id = file_identify(p, r->name, &st, r->title);
+    }
+    fclose(f);
+    return n;
+}
+
+static int lib_ref_is_kind(const lib_ref_t* r, const char* kind) {
+    unsigned long long id = r->id;
+    int upd = !strcmp(kind, "update"), dlc = !strcmp(kind, "dlc");
+    if (!id) return !strcmp(r->token, "updates") == (upd || dlc);
+    if (!(id & 0xFFF)) return !upd && !dlc;
+    return (id & 0xFFF) == 0x800 ? upd : dlc;
+}
+
+static int lib_ref_same_file(const lib_ref_t* a, const lib_ref_t* b) {
+    return !strcmp(a->token, b->token) && !strcasecmp(a->name, b->name); /* exFAT ignores case */
+}
+
+/* Plain form of a title to compare names: "Pok\xC3\xA9mon Demo Switch NSP" -> "pokemondemo". */
+static void title_plain(const char* in, char* out, size_t cap) {
+    static const char FOLD[] = "aaaaaaaceeeeiiiidnooooo_ouuuuypy"; /* U+00E0..U+00FF */
+    static const char* const NOISE[] = {"switch", "nsp", "xci", "nsz", "nup", "rom", "base", "game"};
+    size_t at[64], n = 0;
+    int words = 0, in_word = 0;
+    for (const unsigned char* p = (const unsigned char*)in; *p && n + 1 < cap; p++) {
+        unsigned char c = *p;
+        if (c == 0xC3 && p[1] >= 0x80) c = (unsigned char)FOLD[*++p & 0x1F];
+        else if (c >= 0x80 || c == '\'') continue;
+        if ((c == '[' || c == '(') && n) break;
+        if (!isalnum(c)) { in_word = 0; continue; }
+        if (!in_word) {
+            if (words == 64 || (n && (c == 'v' || c == 'V') && isdigit(p[1]))) break;
+            at[words++] = n;
+            in_word = 1;
+        }
+        out[n++] = (char)tolower(c);
+    }
+    out[n] = 0;
+    while (words > 1) {
+        const char* last = out + at[words - 1];
+        int drop = !strcmp(last, "2") && !strncmp(out + at[words - 2], "switch", 6); /* "Switch 2" */
+        for (size_t i = 0; i < sizeof NOISE / sizeof *NOISE; i++) drop |= !strcmp(last, NOISE[i]);
+        if (!drop) break;
+        out[at[--words]] = 0;
+    }
+}
+
+/* Name inside a game. When it cannot be read here (.nup, no prod.keys), the one
+   EglantinePS5 may have saved in covers/ (its eden_services.cpp: NamePath,
+   HashPath). That one is ignored when the file is newer: it may be
+   another game saved with the same file name. */
+static int game_title(const lib_ref_t* r, char* out, size_t cap) {
+    if (r->title[0]) {
+        snprintf(out, cap, "%s", r->title);
+        return 1;
+    }
+    unsigned h = 2166136261u;
+    for (const char* p = r->name; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+    char p[200];
+    snprintf(p, sizeof p, EGL_ROOT "/covers/%08x.name", h);
+    struct stat st;
+    FILE* f = stat(p, &st) == 0 && (long long)st.st_mtime >= r->mtime ? fopen(p, "r") : NULL;
+    size_t n = f ? fread(out, 1, cap - 1, f) : 0;
+    if (f) fclose(f);
+    out[n] = 0;
+    return n > 0;
+}
+
+/* Saved name of a game, else its file name. */
+static void file_title(const lib_ref_t* r, char* out, size_t cap) {
+    if (game_title(r, out, cap)) return;
+    snprintf(out, cap, "%s", r->name);
+    char* dot = strrchr(out, '.');
+    if (dot) *dot = 0;
+}
+
+static int is_rom_file(const char* name);
+
+/* Files on any connected drive that are what a catalogue entry downloads: the
+   ones this app saved for it and any with the title id dl_id (0 = unknown).
+   When there are none and title is given, the ones with the same name; *by_name
+   tells so, because a name alone is no reason to delete a file. */
+static int lib_matches(int wp_id, const char* kind, unsigned long long dl_id, const char* title, lib_ref_t* out, int max,
+                       int* by_name) {
+    int dlc = !strcmp(kind, "dlc"), n = 0;
+    int mapped = lib_refs(wp_id, out, max);
+    for (int i = 0; i < mapped; i++)
+        if (lib_ref_is_kind(&out[i], kind) && !(dlc && dl_id && out[i].id && out[i].id != dl_id)) out[n++] = out[i];
+    char want[256] = "";
+    if (title && !dlc) title_plain(title, want, sizeof want);
+    *by_name = 0;
+    for (int names = 0; names < 2 && !(names && (n || !want[0])); names++) {
+        if (!names && !dl_id) continue;
+        for (int di = -1; di < DRIVE_COUNT; di++) {
+            const char* token = di < 0 ? "updates" : di == 0 ? "roms" : DRIVE_KEYS[di];
+            char dir[128], p[700], have[512], plain[256];
+            drive_t drv;
+            if (lib_dir_resolve(token, dir, sizeof dir, &drv) != 0 || !drive_online(&drv)) continue;
+            DIR* d = opendir(dir);
+            struct dirent* e;
+            while (d && n < max && (e = readdir(d))) {
+                lib_ref_t r;
+                struct stat st;
+                if (e->d_name[0] == '.' || !is_rom_file(e->d_name) || strlen(e->d_name) >= sizeof r.name) continue;
+                snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+                if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+                snprintf(r.token, sizeof r.token, "%s", token);
+                snprintf(r.name, sizeof r.name, "%s", e->d_name);
+                snprintf(r.label, sizeof r.label, "%s", drv.label);
+                r.mtime = (long long)st.st_mtime;
+                r.size = (long long)st.st_size;
+                r.id = file_identify(p, r.name, &st, r.title);
+                if (names) {
+                    if (!lib_ref_is_kind(&r, kind)) continue;
+                    file_title(&r, have, sizeof have);
+                    title_plain(have, plain, sizeof plain);
+                    if (strcmp(plain, want)) continue;
+                    *by_name = 1;
+                } else {
+                    int known = r.id != dl_id;
+                    for (int i = 0; i < n && !known; i++)
+                        known = !strcmp(out[i].token, r.token) && !strcmp(out[i].name, r.name);
+                    if (known) continue;
+                }
+                out[n++] = r;
+            }
+            if (d) closedir(d);
+        }
+    }
+    return n;
+}
+
+/* Real names for the Library list, "" when unknown or when the file name already
+   says it. Sources: the file itself, the catalogue entry it was downloaded from, the
+   text before a title id in the file name, and last another file of that game. */
+static void lib_titles(const lib_ref_t* refs, char (*titles)[200], int n) {
+    for (int i = 0; i < n; i++) {
+        char t[512];
+        if (game_title(&refs[i], t, sizeof t)) snprintf(titles[i], 200, "%s", t);
+    }
+    FILE* f = fopen(LIB_FILES, "r");
+    char line[600];
+    while (f && fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char* t1 = strchr(line, '\t');
+        char* t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+        if (!t2) continue;
+        *t2 = 0;
+        for (int i = 0; i < n; i++) {
+            if (titles[i][0] || strcmp(refs[i].token, t1 + 1) || strcmp(refs[i].name, t2 + 1)) continue;
+            pthread_mutex_lock(&g_cat_lock);
+            game_t* g = find_game_locked(atoi(line));
+            if (g) snprintf(titles[i], 200, "%s", g->title);
+            pthread_mutex_unlock(&g_cat_lock);
+        }
+    }
+    if (f) fclose(f);
+    for (int i = 0; i < n; i++) {
+        const char* tag = strchr(refs[i].name, '[');
+        if (titles[i][0] || !tag || !title_id(refs[i].name)) continue;
+        int len = (int)(tag - refs[i].name);
+        while (len > 0 && refs[i].name[len - 1] == ' ') len--;
+        snprintf(titles[i], 200, "%.*s", len, refs[i].name);
+    }
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k < n && !titles[i][0] && refs[i].id; k++)
+            if (titles[k][0] && (refs[k].id & ~0x1FFFULL) == (refs[i].id & ~0x1FFFULL))
+                snprintf(titles[i], 200, "%s", titles[k]);
+    for (int i = 0; i < n; i++) {
+        char a[256], b[256];
+        title_plain(refs[i].name, a, sizeof a);
+        title_plain(titles[i], b, sizeof b);
+        if (!strcmp(a, b)) titles[i][0] = 0;
+    }
+}
+
+/* Delete one replaced file. Call with g_libmap_lock held. */
+static int lib_drop(const lib_ref_t* r) {
+    char dir[128], p[700];
+    drive_t d;
+    if (lib_dir_resolve(r->token, dir, sizeof dir, &d) != 0 || !drive_online(&d)) return 0;
+    snprintf(p, sizeof p, "%s/%s", dir, r->name);
+    if (unlink(p) != 0) { slog("library: could not replace %s: %s", p, strerror(errno)); return 0; }
+    lib_after_delete(r->token, r->name);
+    slog("library: replaced %s", p);
+    return 1;
+}
+
+/* After a finished "replace" download: delete the files in old[] that have the
+   title id of a file the job has just written. Keeps newer versions. */
+static int lib_replace_old(int wp_id, const lib_ref_t* old, int old_n) {
+    enum { REF_MAX = 64 };
+    lib_ref_t* now = calloc(REF_MAX, sizeof *now);
+    if (!now) return 0;
+    int n = lib_refs(wp_id, now, REF_MAX), w = 0, removed = 0;
+    for (int i = 0; i < n; i++) {
+        int untouched = 0;
+        for (int k = 0; k < old_n; k++)
+            if (lib_ref_same_file(&now[i], &old[k]) && now[i].mtime == old[k].mtime) untouched = 1;
+        if (!untouched) now[w++] = now[i];
+    }
+    for (int k = 0; k < old_n; k++) {
+        unsigned long long id = old[k].id;
+        int drop = 0;
+        for (int i = 0; id && i < w; i++) {
+            if (lib_ref_same_file(&now[i], &old[k])) { drop = 0; break; }
+            if (now[i].id == id && !title_is_newer(old[k].name, title_version(now[i].name))) drop = 1;
+        }
+        if (drop) removed += lib_drop(&old[k]);
+    }
+    free(now);
+    return removed;
 }
 
 /* ------------------------------------------------------------------ covers */
@@ -3577,6 +3913,10 @@ typedef struct {
     char message[256];
     char error[256];
     char saved_name[260];
+    drive_t dst; /* where this download is saved; fixed when the job is created */
+    unsigned long long dl_id; /* title id in the link or file name, 0 when unknown */
+    int replace;  /* delete the older copy, to use its space */
+    int replaced; /* how many were deleted */
     long long started_ms;
     pthread_t thread;
     int thread_started;
@@ -3634,9 +3974,10 @@ static void job_wait_if_paused(job_t* j) {
 
 static void job_fail(job_t* j, const char* err) {
     pthread_mutex_lock(&g_jobs_lock);
-    snprintf(j->error, sizeof j->error, "%s", err ? err : "failed");
+    snprintf(j->error, sizeof j->error, "%s%s", j->replaced ? "the old file was deleted - " : "", err ? err : "failed");
     j->state = j->cancel ? JS_CANCELLED : JS_FAILED;
-    snprintf(j->message, sizeof j->message, "%s", j->cancel ? "Cancelled" : "Failed");
+    snprintf(j->message, sizeof j->message, "%s%s", j->cancel ? "Cancelled" : "Failed",
+             j->replaced ? " - the old file was deleted" : "");
     pthread_mutex_unlock(&g_jobs_lock);
     slog("job %d: failed: %s", j->id, err ? err : "");
 }
@@ -4514,6 +4855,59 @@ static size_t dl_header(char* data, size_t size, size_t n, void* ud) {
     return len;
 }
 
+static int is_archive_name(const char* name);
+
+/* 1 when the drive surely cannot take the rest of this download. */
+static int dl_no_space(const dl_t* d) {
+    const job_t* j = d->job;
+    double free_b, total_b;
+    if (d->total <= 0) return 0;
+    drive_space(&j->dst, &free_b, &total_b);
+    int arc = is_archive_name(j->expected_filename) || is_archive_name(j->option_url);
+    return free_b >= 0 && free_b < drive_bytes_needed((double)d->total, (double)d->base, arc);
+}
+
+static int dl_magic_ok(const unsigned char* b, size_t n);
+
+/* "Replace" chosen: the new file is arriving, so delete the old one now to use
+   its space. The download may be an archive whose content is still unknown: then
+   only a single old title is taken, never a DLC. Nothing is deleted when the new
+   file would not fit anyway. Returns how many files were deleted. */
+static int dl_replace_first(const dl_t* d) {
+    enum { REF_MAX = 64 };
+    job_t* j = d->job;
+    const char* src = title_id(d->disposition) ? d->disposition
+                      : title_id(j->expected_filename) ? j->expected_filename : j->direct_url;
+    unsigned long long id = title_id(src), seen = 0;
+    int by_name;
+    long ver = id ? title_version(src) : -1;
+    if (!id) id = j->dl_id;
+    lib_ref_t* old = calloc(REF_MAX, sizeof *old);
+    if (!old) return 0;
+    pthread_mutex_lock(&g_libmap_lock);
+    int n = lib_matches(j->wp_id, j->kind, j->dl_id, NULL, old, REF_MAX, &by_name), w = 0, removed = 0, mixed = 0;
+    double freed = 0, free_b, total_b;
+    for (int i = 0; i < n; i++) {
+        unsigned long long oid = old[i].id;
+        if (!oid) continue;
+        if (id ? oid != id || title_is_newer(old[i].name, ver) : !strcmp(j->kind, "dlc")) continue;
+        if (seen && seen != oid) mixed = 1;
+        seen = oid;
+        char dir[128];
+        drive_t drv;
+        if (lib_dir_resolve(old[i].token, dir, sizeof dir, &drv) == 0 && !strcmp(drv.key, j->dst.key))
+            freed += (double)old[i].size;
+        old[w++] = old[i];
+    }
+    drive_space(&j->dst, &free_b, &total_b);
+    int arc = is_archive_name(j->expected_filename) || is_archive_name(j->option_url);
+    int fits = d->total <= 0 || free_b < 0 || free_b + freed >= drive_bytes_needed((double)d->total, (double)d->base, arc);
+    for (int i = 0; fits && !mixed && i < w; i++) removed += lib_drop(&old[i]);
+    pthread_mutex_unlock(&g_libmap_lock);
+    free(old);
+    return removed;
+}
+
 static size_t dl_write(char* data, size_t size, size_t n, void* ud) {
     dl_t* d = (dl_t*)ud;
     size_t len = size * n;
@@ -4535,6 +4929,14 @@ static size_t dl_write(char* data, size_t size, size_t n, void* ud) {
         d->base = 0;
         d->written = 0;
         d->job->got = 0;
+    }
+    int made_room = 0;
+    if (d->written == 0 && d->job->replace && !d->job->replaced && dl_magic_ok((const unsigned char*)data, len))
+        made_room = d->job->replaced = dl_replace_first(d);
+    /* a deleted file may take a moment to show as free space; it was counted above */
+    if (d->written == 0 && !made_room && dl_no_space(d)) {
+        d->write_errno = ENOSPC;
+        return 0;
     }
     size_t off = 0;
     while (off < len) {
@@ -4568,7 +4970,11 @@ static int dl_file_magic_ok(const char* path) {
     unsigned char b[512];
     ssize_t n = read(fd, b, sizeof b);
     close(fd);
-    if (n <= 0) return 0;
+    return n > 0 && dl_magic_ok(b, (size_t)n);
+}
+
+static int dl_magic_ok(const unsigned char* b, size_t n) {
+    if (n > 512) n = 512;
     if (n >= 4 && (!memcmp(b, "Rar!", 4) || !memcmp(b, "PFS0", 4))) return 1;
     if (n >= 4 && b[0] == 'P' && b[1] == 'K' &&
         (b[2] == 3 || b[2] == 5 || b[2] == 7) && (b[3] == 4 || b[3] == 6 || b[3] == 8)) return 1;
@@ -4694,11 +5100,11 @@ static void dl_body_snippet(const char* path, char* out, size_t cap) {
     out[o] = 0;
 }
 
-/* Downloads url into DL_DIR/<filename>; on success fills saved_name and returns 0. */
+/* Downloads url into the job drive's work folder; on success fills saved_name and returns 0. */
 static int download_to_file(job_t* j, const char* url, const char* fallback_name, long long known_total,
                             char* out_name, size_t out_cap, char* err, size_t errcap) {
     char part[600];
-    snprintf(part, sizeof part, DL_DIR "/job%d.part", j->id);
+    snprintf(part, sizeof part, "%s/job%d.part", j->dst.work, j->id);
     char http_url[2048] = {0};
     int use_http = 0;
     int attempt = 0;
@@ -4727,7 +5133,10 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
         if (known_total > 0 && have == known_total) break;
         if (have > 0 && known_total > 0 && have > known_total) { unlink(part); have = 0; }
         int fd = open(part, have > 0 ? O_WRONLY | O_APPEND : O_WRONLY | O_CREAT | O_TRUNC, 0666);
-        if (fd < 0) { snprintf(err, errcap, "cannot write download file"); return -1; }
+        if (fd < 0) {
+            snprintf(err, errcap, drive_online(&j->dst) ? "cannot write to %s" : "%s was disconnected", j->dst.label);
+            return -1;
+        }
         dl_t d;
         memset(&d, 0, sizeof d);
         d.fd = fd;
@@ -4789,7 +5198,15 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
             continue;
         }
         if (d.write_errno == ENOSPC || d.write_errno == EDQUOT) {
-            snprintf(err, errcap, "not enough free space on the console - download stopped");
+            snprintf(err, errcap, "not enough free space on %s (archives need twice their size to unpack)", j->dst.label);
+            return -1;
+        }
+        if (d.write_errno == EFBIG) {
+            snprintf(err, errcap, "%s cannot hold files this big - format it as exFAT", j->dst.label);
+            return -1;
+        }
+        if (!drive_online(&j->dst)) {
+            snprintf(err, errcap, "%s was disconnected", j->dst.label);
             return -1;
         }
         if (d.range_mismatch) {
@@ -4849,7 +5266,7 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
                 safe_filename(name, safe, sizeof safe);
                 snprintf(out_name, out_cap, "%s", safe);
                 char final_path[620];
-                snprintf(final_path, sizeof final_path, DL_DIR "/%s", safe);
+                snprintf(final_path, sizeof final_path, "%s/%s", j->dst.work, safe);
                 if (rename(part, final_path) != 0) {
                     snprintf(err, errcap, "cannot move download into place (%d)", errno);
                     return -1;
@@ -4913,7 +5330,7 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
         safe_filename(fallback_name && fallback_name[0] ? fallback_name : "download.rar", safe, sizeof safe);
         snprintf(out_name, out_cap, "%s", safe);
         char final_path[620];
-        snprintf(final_path, sizeof final_path, DL_DIR "/%s", safe);
+        snprintf(final_path, sizeof final_path, "%s/%s", j->dst.work, safe);
         if (rename(part, final_path) != 0) {
             snprintf(err, errcap, "cannot move download into place (%d)", errno);
             return -1;
@@ -4972,25 +5389,25 @@ static int move_file(const char* from, const char* to) {
 /* Remove the job's download artefacts: the archive/ROM copy we downloaded and
  * any partial file. Only .nsp/.xci/.nsz/.nup files stay, and only in
  * /data/eglantineps5/roms or /data/eglantineps5/updates. */
-static void cleanup_download_files(int job_id, const char* saved) {
+static void cleanup_download_files(const char* work, int job_id, const char* saved) {
     char p[700];
     if (saved && *saved) {
-        snprintf(p, sizeof p, DL_DIR "/%s", saved);
+        snprintf(p, sizeof p, "%s/%s", work, saved);
         unlink(p);
     }
-    snprintf(p, sizeof p, DL_DIR "/job%d.part", job_id);
+    snprintf(p, sizeof p, "%s/job%d.part", work, job_id);
     unlink(p);
 }
 
 /* Startup sweep: nothing left in the work directory is needed after a restart. */
-static void sweep_download_dir(void) {
-    DIR* d = opendir(DL_DIR);
+static void sweep_download_dir(const char* work) {
+    DIR* d = opendir(work);
     if (!d) return;
     struct dirent* e;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.') continue;
         char p[700];
-        snprintf(p, sizeof p, DL_DIR "/%s", e->d_name);
+        snprintf(p, sizeof p, "%s/%s", work, e->d_name);
         struct stat st;
         if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) {
             if (unlink(p) == 0) slog("startup cleanup: removed stale download %s", e->d_name);
@@ -5140,6 +5557,16 @@ static void* job_thread_main(void* arg) {
     int job_id = j->id;
     slog("job %d start: wp=%d kind=%s host=%s url=%.120s", job_id, j->wp_id, j->kind, j->host, j->option_url);
     if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
+    if (!drive_online(&j->dst)) {
+        char msg[120];
+        snprintf(msg, sizeof msg, "%s is not connected", j->dst.label);
+        job_fail(j, msg);
+        return NULL;
+    }
+    mkdir_p(j->dst.work);
+    /* job ids restart with the service: a leftover of an earlier run on a drive
+       plugged in later must not be resumed as this download */
+    cleanup_download_files(j->dst.work, job_id, NULL);
 
     /* share.zip links are checked first: a cached detail JSON from older builds
        may still carry host="direct" for them (the "#Name.7z" fragment used to
@@ -5301,16 +5728,16 @@ static void* job_thread_main(void* arg) {
         }
     }
     if (rc != 0) {
-        cleanup_download_files(job_id, NULL);
+        cleanup_download_files(j->dst.work, job_id, NULL);
         if (j->cancel) job_fail(j, "cancelled");
         else job_fail(j, err[0] ? err : "download failed");
         return NULL;
     }
     if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
     int job_is_update = (!strcmp(j->kind, "update") || !strcmp(j->kind, "dlc"));
-    const char* dest_dir = job_is_update ? EGL_UPD : EGL_ROMS;
+    const char* games_dir = j->dst.games;
     char archive_path[700];
-    snprintf(archive_path, sizeof archive_path, DL_DIR "/%s", saved);
+    snprintf(archive_path, sizeof archive_path, "%s/%s", j->dst.work, saved);
     pthread_mutex_lock(&g_jobs_lock);
     snprintf(j->saved_name, sizeof j->saved_name, "%s", saved);
     j->state = JS_EXTRACTING;
@@ -5324,51 +5751,66 @@ static void* job_thread_main(void* arg) {
     j->dialog_opened = 0;
     pthread_mutex_unlock(&g_jobs_lock);
 
-    mkdir_p(EGL_ROMS);
+    if (!drive_online(&j->dst)) {
+        char msg[120];
+        snprintf(msg, sizeof msg, "%s was disconnected", j->dst.label);
+        job_fail(j, msg);
+        return NULL;
+    }
+    mkdir_p(games_dir);
     mkdir_p(EGL_UPD);
     /* remember what is already in both folders so only this job's new files get
        mapped to its wp id (Library delete / installed bookkeeping) */
     enum { PRE_MAX = 512 };
     char (*before_roms)[200] = calloc(PRE_MAX, 200);
     char (*before_upds)[200] = calloc(PRE_MAX, 200);
-    int before_roms_n = before_roms ? lib_scan_names(EGL_ROMS, before_roms, PRE_MAX) : 0;
+    int before_roms_n = before_roms ? lib_scan_names(games_dir, before_roms, PRE_MAX) : 0;
     int before_upds_n = before_upds ? lib_scan_names(EGL_UPD, before_upds, PRE_MAX) : 0;
+    enum { OLD_MAX = 64 };
+    lib_ref_t* old = j->replace ? calloc(OLD_MAX, sizeof *old) : NULL;
+    int by_name, old_n = old ? lib_matches(j->wp_id, j->kind, j->dl_id, NULL, old, OLD_MAX, &by_name) : 0;
+    int in_games = 0, in_updates = 0;
     /* A direct .nsp/.xci/.nsz/.nup download is not an archive: move it as-is,
        still routing an update-named file into updates/. */
     if (is_rom_file(saved)) {
-        int cls = rom_path_classify(saved);
-        int is_upd = cls >= 0 ? cls : job_is_update;
-        const char* target = is_upd ? EGL_UPD : EGL_ROMS;
+        int is_upd = rom_goes_to_updates(saved, j->kind);
+        const char* target = is_upd ? EGL_UPD : games_dir;
         char dest[760];
         snprintf(dest, sizeof dest, "%s/%s", target, saved);
         if (move_file(archive_path, dest) != 0) {
             free(before_roms);
             free(before_upds);
-            cleanup_download_files(job_id, saved);
+            free(old);
+            cleanup_download_files(j->dst.work, job_id, saved);
             job_fail(j, "could not move the game into its Eglantine folder");
             return NULL;
         }
-        cleanup_download_files(job_id, saved);
+        cleanup_download_files(j->dst.work, job_id, saved);
         slog("job %d: moved %s -> %s", job_id, saved, dest);
+        pthread_mutex_lock(&g_libmap_lock);
         lib_map_add(j->wp_id, lib_dir_token(target), saved);
+        pthread_mutex_unlock(&g_libmap_lock);
+        in_games = !is_upd;
+        in_updates = is_upd;
     } else {
         extract_req_t ex;
         memset(&ex, 0, sizeof ex);
         ex.archive_path = archive_path;
-        ex.dest_dir = EGL_ROMS;
+        ex.dest_dir = games_dir;
         ex.update_dir = EGL_UPD;
-        ex.default_update = job_is_update;
+        ex.kind = j->kind;
         ex.cancel = &j->cancel;
         ex.done_bytes = &j->got;
         ex.total_bytes = &j->total;
         rc = extract_archive(&ex);
         /* Never keep the archive (or a partial file) after an unpack attempt:
            only the unpacked .nsp files belong in Eglantine's folders. */
-        cleanup_download_files(job_id, saved);
+        cleanup_download_files(j->dst.work, job_id, saved);
         j->dialog_opened = 0;
         if (rc != 0) {
             free(before_roms);
             free(before_upds);
+            free(old);
             if (j->cancel) job_fail(j, "cancelled");
             else {
                 if (!job_is_update && (strstr(ex.err, "emulator ROM dump") || strstr(ex.err, "did not contain")))
@@ -5377,17 +5819,29 @@ static void* job_thread_main(void* arg) {
             }
             return NULL;
         }
-        slog("job %d: unpacked %s -> %s + %s", job_id, saved, EGL_ROMS, EGL_UPD);
-        if (before_roms) lib_record_new_files(j->wp_id, EGL_ROMS, before_roms, before_roms_n);
+        slog("job %d: unpacked %s -> %s + %s", job_id, saved, games_dir, EGL_UPD);
+        in_games = ex.wrote_games > 0;
+        in_updates = ex.wrote_updates > 0;
+        pthread_mutex_lock(&g_libmap_lock);
+        if (before_roms) lib_record_new_files(j->wp_id, games_dir, before_roms, before_roms_n);
         if (before_upds) lib_record_new_files(j->wp_id, EGL_UPD, before_upds, before_upds_n);
+        pthread_mutex_unlock(&g_libmap_lock);
     }
     free(before_roms);
     free(before_upds);
+    if (old_n) {
+        pthread_mutex_lock(&g_libmap_lock);
+        j->replaced += lib_replace_old(j->wp_id, old, old_n);
+        pthread_mutex_unlock(&g_libmap_lock);
+    }
+    free(old);
     add_library_entry(j->wp_id, j->title);
     pthread_mutex_lock(&g_jobs_lock);
     j->state = JS_DONE;
     j->got = j->total > 0 ? j->total : 0;
-    snprintf(j->message, sizeof j->message, "In Eglantine - reopen EglantinePS5 and open its Library");
+    snprintf(j->message, sizeof j->message, "Saved in %s%s%s%s%s", in_games ? games_dir : "", in_games && in_updates ? " and " : "",
+             in_updates ? EGL_UPD : "", j->replaced ? " - old file replaced" : "",
+             in_games && !strncmp(j->dst.key, "ext", 3) ? " - EglantinePS5 needs its Game files folder on this drive" : "");
     pthread_mutex_unlock(&g_jobs_lock);
     slog("job %d: done (%s)", job_id, saved);
     return NULL;
@@ -5406,9 +5860,38 @@ static void* job_thread(void* arg) {
     return NULL;
 }
 
+/* General "Download to" choice, kept across restarts. */
+#define DRIVE_FILE DATA_ROOT "/drive.txt"
+
+static void default_drive_get(drive_t* d) {
+    char key[16] = {0};
+    FILE* f = fopen(DRIVE_FILE, "r");
+    if (f) {
+        if (fgets(key, sizeof key, f)) key[strcspn(key, "\r\n")] = 0;
+        fclose(f);
+    }
+    if (drive_from_key(key, d) != 0) drive_from_key("data", d);
+}
+
+static int default_drive_set(const char* key) {
+    FILE* f = fopen(DRIVE_FILE ".tmp", "w");
+    if (!f) return -1;
+    int ok = fprintf(f, "%s\n", key) > 0;
+    if (fclose(f) != 0) ok = 0;
+    return ok && rename(DRIVE_FILE ".tmp", DRIVE_FILE) == 0 ? 0 : -1;
+}
+
+/* drive: key of the destination, or empty for the general choice. */
 static int create_job(int wp_id, const char* title, const char* url, const char* host, const char* kind,
-                      const char* expected_filename, char* err, size_t errcap) {
+                      const char* expected_filename, const char* drive, int replace, char* err, size_t errcap) {
     if (!url || !*url) { snprintf(err, errcap, "missing url"); return -1; }
+    /* EglantinePS5 reads updates and DLC only from its own folder */
+    int is_upd = kind && (!strcmp(kind, "update") || !strcmp(kind, "dlc"));
+    drive_t dst;
+    if (is_upd) drive_from_key("data", &dst);
+    else if (!drive || !*drive) default_drive_get(&dst);
+    else if (drive_from_key(drive, &dst) != 0) { snprintf(err, errcap, "unknown drive"); return -1; }
+    if (!drive_online(&dst)) { snprintf(err, errcap, "%s is not connected", dst.label); return -1; }
     char cleaned[2400];
     clean_url(url, cleaned, sizeof cleaned);
     if (!cleaned[0] || !url_is_http(cleaned)) { snprintf(err, errcap, "bad download url"); return -1; }
@@ -5417,6 +5900,17 @@ static int create_job(int wp_id, const char* title, const char* url, const char*
     /* Multiple downloads can run side by side (each has its own thread/part
        file); the Downloads screen lets the user pause, resume or cancel any. */
     job_t* slot = NULL;
+    /* pressing download twice joins the running download instead of fetching
+       the same file in parallel */
+    for (int i = 0; i < MAX_JOBS; i++) {
+        int s = g_jobs[i].state;
+        if (g_jobs[i].used && !g_jobs[i].cancel && s != JS_DONE && s != JS_FAILED && s != JS_CANCELLED &&
+            !strcmp(g_jobs[i].option_url, url)) {
+            int id = g_jobs[i].id;
+            pthread_mutex_unlock(&g_jobs_lock);
+            return id;
+        }
+    }
     /* recycle a finished slot whose worker has completely exited */
     for (int i = 0; i < MAX_JOBS; i++) {
         int s = g_jobs[i].state;
@@ -5437,6 +5931,10 @@ static int create_job(int wp_id, const char* title, const char* url, const char*
     slot->thread_running = 1;
     slot->id = ++g_job_seq;
     slot->wp_id = wp_id;
+    slot->dst = dst;
+    slot->replace = replace;
+    slot->dl_id = expected_filename ? title_id(expected_filename) : 0;
+    if (!slot->dl_id) slot->dl_id = title_id(url);
     snprintf(slot->title, sizeof slot->title, "%s", title ? title : "");
     snprintf(slot->option_url, sizeof slot->option_url, "%s", url);
     snprintf(slot->host, sizeof slot->host, "%s", host ? host : "");
@@ -5487,6 +5985,7 @@ static cJSON* job_json_locked(job_t* j) {
     cJSON_AddNumberToObject(o, "got", (double)j->got);
     cJSON_AddNumberToObject(o, "total", (double)j->total);
     cJSON_AddStringToObject(o, "savedName", j->saved_name);
+    cJSON_AddStringToObject(o, "drive", j->dst.label);
     cJSON_AddBoolToObject(o, "dialogOpened", j->dialog_opened != 0);
     cJSON_AddNumberToObject(o, "elapsedMs", (double)(now_ms() - j->started_ms));
     return o;
@@ -5919,7 +6418,7 @@ static void update_html_to_text(const char* html, char* out, size_t cap) {
     out[o] = 0;
 }
 
-/* First entry of releases.atom: <entry>β€¦/releases/tag/vX.Y.Zβ€¦<content>notes */
+/* First entry of releases.atom: <entry>…/releases/tag/vX.Y.Z…<content>notes */
 static int update_parse_atom(const char* body, char* tag, size_t tagcap, char* notes, size_t notescap) {
     tag[0] = 0;
     if (notes && notescap) notes[0] = 0;
@@ -7050,6 +7549,63 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         cJSON_Delete(o);
         return;
     }
+    if (!strcmp(path, "/api/drives")) {
+        if (!strcmp(method, "POST")) {
+            cJSON* root = cJSON_ParseWithLength(body ? body : "", bodylen);
+            drive_t d;
+            int ok = root && drive_from_key(js(root, "default"), &d) == 0;
+            cJSON_Delete(root);
+            if (!ok) { respond_err(fd, 400, "unknown drive"); return; }
+            if (!drive_online(&d)) { respond_err(fd, 409, "that drive is not connected"); return; }
+            if (default_drive_set(d.key) != 0) { respond_err(fd, 500, "could not save the choice"); return; }
+            slog("drives: downloads now go to %s (%s)", d.label, d.games);
+        }
+        drive_t def;
+        default_drive_get(&def);
+        cJSON* o = cJSON_CreateObject();
+        cJSON* arr = cJSON_AddArrayToObject(o, "drives");
+        cJSON_AddBoolToObject(o, "ok", 1);
+        cJSON_AddStringToObject(o, "default", def.key);
+        cJSON_AddStringToObject(o, "defaultLabel", def.label);
+        for (int i = 0; i < DRIVE_COUNT; i++) {
+            drive_t d;
+            if (drive_from_key(DRIVE_KEYS[i], &d) != 0 || !drive_online(&d)) continue;
+            double free_b, total_b;
+            drive_space(&d, &free_b, &total_b);
+            cJSON* it = cJSON_CreateObject();
+            cJSON_AddStringToObject(it, "key", d.key);
+            cJSON_AddStringToObject(it, "label", d.label);
+            cJSON_AddStringToObject(it, "path", d.games);
+            cJSON_AddNumberToObject(it, "free", free_b);
+            cJSON_AddNumberToObject(it, "total", total_b);
+            cJSON_AddItemToArray(arr, it);
+        }
+        /* ?wp=&kind=&id=&title=: what that catalogue entry already has on disk */
+        char wp_s[16], kind[12], id_s[20], title[800];
+        int wp = atoi(query_param(query, "wp", wp_s, sizeof wp_s));
+        query_param(query, "kind", kind, sizeof kind);
+        lib_ref_t* refs = wp > 0 ? calloc(64, sizeof *refs) : NULL;
+        if (refs) {
+            cJSON* have = cJSON_AddArrayToObject(o, "existing");
+            int can = 0, by_name;
+            unsigned long long id = strtoull(query_param(query, "id", id_s, sizeof id_s), NULL, 16);
+            query_param(query, "title", title, sizeof title);
+            int n = lib_matches(wp, kind, id, title, refs, 64, &by_name);
+            for (int i = 0; i < n; i++) {
+                if (refs[i].id && !by_name) can = 1;
+                cJSON* it = cJSON_CreateObject();
+                cJSON_AddStringToObject(it, "name", refs[i].name);
+                cJSON_AddStringToObject(it, "drive", refs[i].label);
+                cJSON_AddItemToArray(have, it);
+            }
+            cJSON_AddBoolToObject(o, "canReplace", can);
+            cJSON_AddBoolToObject(o, "byName", by_name);
+            free(refs);
+        }
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
     if (!strcmp(path, "/api/shutdown")) {
         cJSON* o = cJSON_CreateObject();
         cJSON_AddBoolToObject(o, "ok", 1);
@@ -7304,7 +7860,8 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         const char* kind = js(root, "kind");
         const char* fname = js(root, "filename");
         char err[200] = {0};
-        int id = create_job(wp_id, title, url, host, kind, fname, err, sizeof err);
+        int id = create_job(wp_id, title, url, host, kind, fname, js(root, "drive"),
+                            cJSON_IsTrue(cJSON_GetObjectItem(root, "replace")), err, sizeof err);
         cJSON_Delete(root);
         if (id < 0) { respond_err(fd, 409, err); return; }
         cJSON* o = cJSON_CreateObject();
@@ -7319,7 +7876,7 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         const char* url = js(root, "url");
         const char* fname = js(root, "filename");
         char err[200] = {0};
-        int id = create_job(900000, "Test capture", url, "test", "game", fname, err, sizeof err);
+        int id = create_job(900000, "Test capture", url, "test", "game", fname, "", 0, err, sizeof err);
         cJSON_Delete(root);
         if (id < 0) { respond_err(fd, 409, err); return; }
         cJSON* o = cJSON_CreateObject();
@@ -7346,6 +7903,20 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         }
         cJSON* o = job_json_locked(j);
         pthread_mutex_unlock(&g_jobs_lock);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    /* forget finished downloads; the files stay where they are */
+    if (!strcmp(path, "/api/jobs/clear") && !strcmp(method, "POST")) {
+        pthread_mutex_lock(&g_jobs_lock);
+        for (int i = 0; i < MAX_JOBS; i++) {
+            int s = g_jobs[i].state;
+            if (!g_jobs[i].thread_running && (s == JS_DONE || s == JS_FAILED || s == JS_CANCELLED)) g_jobs[i].used = 0;
+        }
+        pthread_mutex_unlock(&g_jobs_lock);
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", 1);
         respond_json(fd, 200, o);
         cJSON_Delete(o);
         return;
@@ -7422,18 +7993,20 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         if (!root) { respond_err(fd, 400, "bad json"); return; }
         const char* dir = js(root, "dir");
         const char* name = js(root, "name");
-        int is_upd = !strcmp(dir, "updates");
-        int dir_ok = !strcmp(dir, "roms") || is_upd;
+        char base[128], dtoken[16];
+        drive_t drv;
+        int dir_ok = lib_dir_resolve(dir, base, sizeof base, &drv) == 0;
         size_t nl = strlen(name);
         int name_ok = nl > 0 && nl < 200 && strcmp(name, ".") && strcmp(name, "..") &&
                       !strchr(name, '/') && !strchr(name, '\\');
+        /* on other drives only listed game files can be deleted */
+        if (dir_ok && strcmp(drv.key, "data") && (!is_rom_file(name) || !drive_online(&drv))) name_ok = 0;
         if (!dir_ok || !name_ok) {
             cJSON_Delete(root);
             respond_err(fd, 400, "bad library entry");
             return;
         }
-        const char* base = is_upd ? EGL_UPD : EGL_ROMS;
-        const char* dtoken = is_upd ? "updates" : "roms";
+        snprintf(dtoken, sizeof dtoken, "%s", dir);
         char p[700];
         snprintf(p, sizeof p, "%s/%s", base, name);
         struct stat st;
@@ -7462,7 +8035,9 @@ static void handle_api(int fd, const char* method, const char* path, const char*
             respond_err(fd, 500, msg);
             return;
         }
+        pthread_mutex_lock(&g_libmap_lock);
         lib_after_delete(dtoken, name);
+        pthread_mutex_unlock(&g_libmap_lock);
         slog("library: deleted %s (%lld bytes)", p, freed);
         cJSON* o = cJSON_CreateObject();
         cJSON_AddBoolToObject(o, "ok", 1);
@@ -7475,28 +8050,57 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         return;
     }
     if (!strcmp(path, "/api/library")) {
-        /* simple scan of the two Eglantine folders */
+        /* simple scan of the two Eglantine folders and the games folder of
+           every connected drive */
         cJSON* o = cJSON_CreateObject();
         cJSON* arr = cJSON_CreateArray();
-        const char* dirs[2] = {EGL_ROMS, EGL_UPD};
-        for (int di = 0; di < 2; di++) {
-            DIR* d = opendir(dirs[di]);
+        enum { NAMED_MAX = 240 }; /* what the app lists: 120 games and 120 updates */
+        lib_ref_t* refs = calloc(NAMED_MAX, sizeof *refs);
+        char (*titles)[200] = calloc(NAMED_MAX, 200);
+        int named = 0;
+        for (int di = -1; di < DRIVE_COUNT; di++) {
+            const char* token = di < 0 ? "updates" : di == 0 ? "roms" : DRIVE_KEYS[di];
+            char dir[128];
+            drive_t drv;
+            if (lib_dir_resolve(token, dir, sizeof dir, &drv) != 0 || !drive_online(&drv)) continue;
+            DIR* d = opendir(dir);
             if (!d) continue;
             struct dirent* e;
             while ((e = readdir(d))) {
                 if (e->d_name[0] == '.') continue;
                 char p[600];
-                snprintf(p, sizeof p, "%s/%s", dirs[di], e->d_name);
+                if (di > 0 && !is_rom_file(e->d_name)) continue;
+                snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
                 struct stat st;
                 if (stat(p, &st) != 0 || !S_ISREG(st.st_mode)) continue;
                 cJSON* f = cJSON_CreateObject();
                 cJSON_AddStringToObject(f, "name", e->d_name);
                 cJSON_AddNumberToObject(f, "size", (double)st.st_size);
-                cJSON_AddStringToObject(f, "dir", di ? "updates" : "roms");
+                cJSON_AddStringToObject(f, "dir", token);
+                cJSON_AddStringToObject(f, "drive", drv.label);
+                char id[20];
+                char inside[200];
+                unsigned long long tid = file_identify(p, e->d_name, &st, inside);
+                snprintf(id, sizeof id, "%016llx", tid);
+                cJSON_AddStringToObject(f, "titleId", id);
                 cJSON_AddItemToArray(arr, f);
+                if (refs && titles && named < NAMED_MAX) {
+                    lib_ref_t* r = &refs[named++]; /* same order as arr */
+                    snprintf(r->token, sizeof r->token, "%s", token);
+                    snprintf(r->name, sizeof r->name, "%s", e->d_name);
+                    r->mtime = (long long)st.st_mtime;
+                    r->id = tid;
+                    snprintf(r->title, sizeof r->title, "%s", inside);
+                }
             }
             closedir(d);
         }
+        if (named) lib_titles(refs, titles, named);
+        cJSON* row = arr->child;
+        for (int i = 0; i < named; i++, row = row->next)
+            if (titles[i][0]) cJSON_AddStringToObject(row, "title", titles[i]);
+        free(refs);
+        free(titles);
         cJSON_AddItemToObject(o, "files", arr);
         respond_json(fd, 200, o);
         cJSON_Delete(o);
@@ -7598,7 +8202,12 @@ int switchd_main(void) {
     mkdir_p(EGL_ROOT);
     mkdir_p(EGL_ROMS);
     mkdir_p(EGL_UPD);
-    sweep_download_dir();
+    /* Only our own work folders are swept on other drives: the games folder of
+       a USB drive belongs to the user and is never cleaned or rearranged. */
+    for (int i = 0; i < DRIVE_COUNT; i++) {
+        drive_t d;
+        if (drive_from_key(DRIVE_KEYS[i], &d) == 0 && drive_online(&d)) sweep_download_dir(d.work);
+    }
     sweep_archive_files(EGL_ROMS);
     sweep_archive_files(EGL_UPD);
     migrate_eglantine_layout();

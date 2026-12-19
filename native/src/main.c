@@ -160,6 +160,7 @@ typedef struct {
     char message[260];
     char error[260];
     char saved[240];
+    char drive[32];
     double got, total, elapsed;
     double prev_got;
     unsigned int prev_ms;
@@ -167,12 +168,22 @@ typedef struct {
     char speed_state[24]; /* state the speed was measured in (reset on change) */
 } dl_item_t;
 
-typedef struct { char name[200]; long long size; } egl_entry_t;
+typedef struct {
+    char name[200];
+    long long size;
+    char dir[12];
+    char drive[32];
+    unsigned long long id; /* title id the service found inside the file or in its name */
+    char title[200];       /* real name when the file name does not say it */
+} egl_entry_t;
+
+typedef struct { char key[12]; char label[32]; char path[96]; double free_b, total_b; } drive_item_t;
+#define DRIVES_MAX 11
 
 typedef enum {
     J_NONE = 0, J_STATUS, J_CATS, J_CATALOG, J_COVER, J_DETAIL, J_START_DL, J_START_TEST, J_JOB, J_JOBS,
-    J_CANCEL, J_PAUSE, J_RESUME, J_OPENED, J_START_SVC, J_STOP_SVC, J_LIB, J_LIB_DEL, J_APPLY_UPD, J_UPD_CHECK,
-    J_UPD_INSTALL, J_DIAG
+    J_CANCEL, J_PAUSE, J_RESUME, J_CLEAR, J_OPENED, J_START_SVC, J_STOP_SVC, J_LIB, J_LIB_DEL, J_APPLY_UPD, J_UPD_CHECK,
+    J_UPD_INSTALL, J_DIAG, J_DRIVES
 } jkind_t;
 
 typedef struct job {
@@ -180,6 +191,7 @@ typedef struct job {
     /* params */
     int a, b, c;
     char s1[8192], s2[256], s3[300];
+    unsigned long long title_id;
     int gen, append, offset;
 
     /* results */
@@ -203,6 +215,13 @@ typedef struct job {
     egl_entry_t l_roms[120];
     egl_entry_t l_upd[120];
     int l_roms_n, l_upd_n;
+
+    /* download destinations */
+    drive_item_t drives[DRIVES_MAX];
+    int drives_n;
+    char drive_def[12], drive_def_label[32];
+    int have_n, have_replace;
+    char have[300];
 
     /* categories */
     category_t c_cats[20];
@@ -331,6 +350,21 @@ typedef struct {
     /* options */
     int opt_sel;
 
+    /* download destination window: 0 closed, 1 choose for this download,
+       2 choose the general default (Library), 3 an update or DLC: shown only
+       when there is already one */
+    unsigned int drv_shown_ms; /* when the drive list appeared */
+    int drv_open;
+    int drv_sel, drv_loading;
+    drive_item_t drives[DRIVES_MAX];
+    int ndrives;
+    char drv_def[12], drv_def_label[32];
+    char drv_err[200];
+    char dl_drive[12]; /* destination of the queued download */
+    int dl_replace;    /* delete the older copy when it is saved */
+    int have_n, have_replace; /* files the chosen title already has */
+    char have[300];
+
     /* library: 0 = Games (roms), 1 = Updates & DLC (updates); one cursor and
        scroll position per section so switching back remembers where you were */
     int lib_sec;
@@ -340,7 +374,9 @@ typedef struct {
     unsigned int lib_last_poll;
     int lib_confirm; /* 0 none, 1 confirm delete, 2 delete request in flight */
     char lib_del_dir[16];
+    char lib_del_drive[32];
     char lib_del_name[200];
+    char lib_del_label[420]; /* the same file as the list shows it */
     char lib_note[220]; /* last delete result, shown next to the section tabs */
     int lib_note_err;
     unsigned int lib_note_ms;
@@ -398,6 +434,7 @@ static job_t* g_status_job = NULL; /* background pollers never starve the UI req
 static job_t* g_cover_job = NULL;
 static job_t* g_jobs_job = NULL;
 static job_t* g_lib_job = NULL;
+static job_t* g_drives_job = NULL;
 static job_t* g_jobpoll_job = NULL;
 static job_t* g_diag_job = NULL;
 static int g_diag_ready_sent = 0;
@@ -413,11 +450,18 @@ static int g_egl_roms_n;
 static egl_entry_t g_egl_upd[120];
 static int g_egl_upd_n;
 
+/* "Real Name - file1.nsp", or just the file name when it already says it. */
+static const char* egl_label(const egl_entry_t* e, char* out, size_t cap) {
+    if (e->title[0]) snprintf(out, cap, "%s  —  %s", e->title, e->name);
+    else snprintf(out, cap, "%s", e->name);
+    return out;
+}
+
 static void sort_egl_entries(egl_entry_t* out, int n) {
     for (int i = 1; i < n; i++) {
         egl_entry_t key = out[i];
         int k = i - 1;
-        while (k >= 0 && strcasecmp(out[k].name, key.name) > 0) { out[k + 1] = out[k]; k--; }
+        while (k >= 0 && strcasecmp(out[k].title[0] ? out[k].title : out[k].name, key.title[0] ? key.title : key.name) > 0) { out[k + 1] = out[k]; k--; }
         out[k + 1] = key;
     }
 }
@@ -521,6 +565,22 @@ static void json_escape_str(const char* in, char* out, size_t cap) {
         else out[n++] = (char)c;
     }
     out[n] = 0;
+}
+
+/* First 16-digit title id in a file name or link, 0 when it has none. */
+static unsigned long long name_title_id(const char* name) {
+    for (const char* p = name; *p; p++) {
+        if (!isxdigit((unsigned char)*p)) continue;
+        size_t n = strspn(p, "0123456789abcdefABCDEF");
+        if (n == 16 && p[0] == '0' && p[1] == '1') {
+            char hex[17];
+            memcpy(hex, p, 16);
+            hex[16] = 0;
+            return strtoull(hex, NULL, 16);
+        }
+        p += n - 1;
+    }
+    return 0;
 }
 
 static void url_encode_q(const char* in, char* out, size_t cap) {
@@ -936,6 +996,7 @@ static int thread_main(void* arg) {
                     snprintf(d->message, sizeof d->message, "%s", jstr(jget(it, "message"), ""));
                     snprintf(d->error, sizeof d->error, "%s", jstr(jget(it, "error"), ""));
                     snprintf(d->saved, sizeof d->saved, "%s", jstr(jget(it, "savedName"), ""));
+                    snprintf(d->drive, sizeof d->drive, "%s", jstr(jget(it, "drive"), ""));
                     d->got = jnum(jget(it, "got"), 0);
                     d->total = jnum(jget(it, "total"), 0);
                     d->elapsed = jnum(jget(it, "elapsedMs"), 0);
@@ -948,9 +1009,10 @@ static int thread_main(void* arg) {
         snprintf(url, sizeof url, "%s/api/job/%d/opened", SERVICE_BASE, j->a);
         if (http_request("POST", url, NULL, "{}", &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
         else { http_resp_free(&r); j->ok = 1; }
-    } else if (j->kind == J_CANCEL || j->kind == J_PAUSE || j->kind == J_RESUME) {
-        const char* ep = j->kind == J_CANCEL ? "cancel" : j->kind == J_PAUSE ? "pause" : "resume";
-        snprintf(url, sizeof url, "%s/api/%s/%d", SERVICE_BASE, ep, j->a);
+    } else if (j->kind == J_CANCEL || j->kind == J_PAUSE || j->kind == J_RESUME || j->kind == J_CLEAR) {
+        const char* ep = j->kind == J_CANCEL ? "cancel" : j->kind == J_PAUSE ? "pause" : j->kind == J_CLEAR ? "clear" : "resume";
+        if (j->kind == J_CLEAR) snprintf(url, sizeof url, "%s/api/jobs/clear", SERVICE_BASE);
+        else snprintf(url, sizeof url, "%s/api/%s/%d", SERVICE_BASE, ep, j->a);
         if (http_request("POST", url, NULL, "{}", &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
         else {
             int ok = r.status == 200;
@@ -1020,10 +1082,60 @@ static int thread_main(void* arg) {
                     memset(dst, 0, sizeof *dst);
                     snprintf(dst->name, sizeof dst->name, "%s", name);
                     dst->size = (long long)jnum(jget(it, "size"), 0);
+                    snprintf(dst->dir, sizeof dst->dir, "%s", jstr(jget(it, "dir"), "roms"));
+                    snprintf(dst->drive, sizeof dst->drive, "%s", jstr(jget(it, "drive"), ""));
+                    dst->id = strtoull(jstr(jget(it, "titleId"), "0"), NULL, 16);
+                    snprintf(dst->title, sizeof dst->title, "%s", jstr(jget(it, "title"), ""));
                 }
                 json_free(root);
                 j->ok = 1;
             }
+        }
+    } else if (j->kind == J_DRIVES) {
+        /* s1 empty = read the drives, else the body that saves the default */
+        if (j->a > 0) {
+            char title[760];
+            url_encode_q(j->s3, title, sizeof title);
+            snprintf(url, sizeof url, "%s/api/drives?wp=%d&kind=%s&id=%016llx&title=%s", SERVICE_BASE, j->a, j->s2,
+                     j->title_id, title);
+        }
+        else snprintf(url, sizeof url, "%s/api/drives", SERVICE_BASE);
+        if (http_request(j->s1[0] ? "POST" : "GET", url, NULL, j->s1[0] ? j->s1 : NULL, &r, err, sizeof err) != 0) {
+            snprintf(j->err, sizeof j->err, "%s", err);
+        } else {
+            int status = (int)r.status;
+            jval* root = r.body ? json_parse(r.body) : NULL;
+            http_resp_free(&r);
+            if (status != 200 || !root) {
+                snprintf(j->err, sizeof j->err, "%s", jstr(jget(root, "error"), "could not read the drives"));
+            } else {
+                jval* arr = jget(root, "drives");
+                int n = jlen(arr);
+                for (int i = 0; i < n && j->drives_n < DRIVES_MAX; i++) {
+                    jval* it = jat(arr, i);
+                    drive_item_t* d = &j->drives[j->drives_n++];
+                    snprintf(d->key, sizeof d->key, "%s", jstr(jget(it, "key"), ""));
+                    snprintf(d->label, sizeof d->label, "%s", jstr(jget(it, "label"), ""));
+                    snprintf(d->path, sizeof d->path, "%s", jstr(jget(it, "path"), ""));
+                    d->free_b = jnum(jget(it, "free"), -1);
+                    d->total_b = jnum(jget(it, "total"), -1);
+                }
+                snprintf(j->drive_def, sizeof j->drive_def, "%s", jstr(jget(root, "default"), "data"));
+                snprintf(j->drive_def_label, sizeof j->drive_def_label, "%s", jstr(jget(root, "defaultLabel"), ""));
+                jval* have = jget(root, "existing");
+                j->have_n = have ? jlen(have) : 0;
+                j->have_replace = jbool(jget(root, "canReplace"), 0);
+                if (j->have_n > 0) {
+                    jval* it = jat(have, 0);
+                    char more[24] = "";
+                    if (j->have_n > 1) snprintf(more, sizeof more, " (+%d more)", j->have_n - 1);
+                    snprintf(j->have, sizeof j->have, "%s %s%s: %s",
+                             jbool(jget(root, "byName"), 0) ? "You may already have this on" : "Already on", jstr(jget(it, "drive"), ""), more,
+                             jstr(jget(it, "name"), ""));
+                }
+                j->ok = 1;
+            }
+            if (root) json_free(root);
         }
     } else if (j->kind == J_LIB_DEL) {
         snprintf(url, sizeof url, "%s/api/library/delete", SERVICE_BASE);
@@ -1467,11 +1579,12 @@ static void send_start_download(void) {
         json_escape_str(o->kind, e_kind, sizeof e_kind);
         json_escape_str(o->filename, e_fn, sizeof e_fn);
         bn = snprintf(j->s1, sizeof j->s1,
-                      "{\"wpId\":%d,\"title\":\"%s\",\"url\":\"%s\",\"host\":\"%s\",\"kind\":\"%s\",\"filename\":\"%s\"}",
-                      wp, e_title, e_url, e_host, e_kind, e_fn);
+                      "{\"wpId\":%d,\"title\":\"%s\",\"url\":\"%s\",\"host\":\"%s\",\"kind\":\"%s\",\"filename\":\"%s\",\"drive\":\"%s\",\"replace\":%s}",
+                      wp, e_title, e_url, e_host, e_kind, e_fn, app.dl_drive,
+                      app.dl_replace ? "true" : "false");
         j->kind = J_START_DL;
-        logmsg("download start requested: wp=%d opt=%d host=%s kind=%s (%s)", wp, app.opt_sel, o->host, o->kind,
-               o->label);
+        logmsg("download start requested: wp=%d opt=%d host=%s kind=%s drive=%s (%s)", wp, app.opt_sel, o->host,
+               o->kind, app.dl_drive[0] ? app.dl_drive : "default", o->label);
     }
     if (bn < 0 || (size_t)bn >= sizeof j->s1) {
         free(j);
@@ -1493,7 +1606,7 @@ static void request_job_poll(void) {
 }
 
 /* Send one control request (pause/resume/cancel). If another network request
-   is in flight, remember it and dispatch as soon as that one finishes β€” the
+   is in flight, remember it and dispatch as soon as that one finishes — the
    user's button press must never be silently dropped. */
 static void enqueue_job_ctl(int kind, int id) {
     int next = (app.ctl_q_tail + 1) % 8;
@@ -1563,6 +1676,37 @@ static void request_library(void) {
     app.lib_pending = 1;
     app.lib_last_poll = SDL_GetTicks();
     if (!start_job_slot(&g_lib_job, j)) app.lib_pending = 0;
+}
+
+/* Open the destination window. key = NULL reads the drives, else saves that
+   drive as the general default. Uses its own slot like the other pollers. */
+static void request_drives(const char* key) {
+    if (g_drives_job) return;
+    app.drv_err[0] = 0;
+    job_t* j = calloc(1, sizeof(job_t));
+    if (!j) { snprintf(app.drv_err, sizeof app.drv_err, "out of memory"); return; }
+    j->kind = J_DRIVES;
+    if (app.drv_open != 2 && app.opt_sel >= 0 && app.opt_sel < app.d.nopts) {
+        j->a = app.detail_id;
+        snprintf(j->s2, sizeof j->s2, "%s", app.d.opts[app.opt_sel].kind);
+        snprintf(j->s3, sizeof j->s3, "%s", app.d.title);
+        j->title_id = name_title_id(app.d.opts[app.opt_sel].filename);
+        if (!j->title_id) j->title_id = name_title_id(app.d.opts[app.opt_sel].url);
+    }
+    if (key) snprintf(j->s1, sizeof j->s1, "{\"default\":\"%s\"}", key);
+    app.drv_loading = 1;
+    if (!start_job_slot(&g_drives_job, j)) {
+        app.drv_loading = 0;
+        snprintf(app.drv_err, sizeof app.drv_err, "could not start the request");
+    }
+}
+
+static void open_drives(int mode) {
+    app.drv_open = mode;
+    app.drv_sel = 0;
+    app.ndrives = 0;
+    app.have_n = 0;
+    request_drives(NULL);
 }
 
 /* Ask the service to delete the file currently confirmed in the Library tab.
@@ -1919,7 +2063,7 @@ static void consume_job(job_t* j) {
             /* An app update replaces the package on disk, but an elfldr-spawned
                switchd keeps running until it is told to stop, so a fresh app
                could still be talking to the previous service version (and its
-               old download bugs). Restart it once when versions differ β€” before
+               old download bugs). Restart it once when versions differ — before
                anything else starts a request and takes the single job slot. */
             if (j->s_version[0]) snprintf(app.svc_version, sizeof app.svc_version, "%s", j->s_version);
             if (app.svc_version[0] && strcmp(app.svc_version, APP_VERSION) != 0 &&
@@ -2077,7 +2221,7 @@ static void consume_job(job_t* j) {
         if (j->ok && j->new_job_id > 0) {
             app.job_id = j->new_job_id;
             snprintf(app.job_state, sizeof app.job_state, "browser");
-            snprintf(app.job_msg, sizeof app.job_msg, "Startingβ€¦");
+            snprintf(app.job_msg, sizeof app.job_msg, "Starting…");
             app.job_err[0] = 0;
             app.job_browser[0] = 0;
             app.job_saved[0] = 0;
@@ -2212,8 +2356,8 @@ static void consume_job(job_t* j) {
         }
     } else if (j->kind == J_OPENED) {
         logmsg("dialog opened reported for job %d", j->a);
-    } else if (j->kind == J_CANCEL || j->kind == J_PAUSE || j->kind == J_RESUME) {
-        const char* what = j->kind == J_CANCEL ? "cancel" : j->kind == J_PAUSE ? "pause" : "resume";
+    } else if (j->kind == J_CANCEL || j->kind == J_PAUSE || j->kind == J_RESUME || j->kind == J_CLEAR) {
+        const char* what = j->kind == J_CANCEL ? "cancel" : j->kind == J_PAUSE ? "pause" : j->kind == J_CLEAR ? "clear" : "resume";
         if (j->ok) logmsg("%s sent for job %d", what, j->a);
         else logmsg("%s failed for job %d: %s", what, j->a, j->err);
         app.job_last_poll = 0;
@@ -2233,6 +2377,49 @@ static void consume_job(job_t* j) {
                        g_egl_roms_n > 0 ? " - " : "", g_egl_roms_n > 0 ? g_egl_roms[0].name : "");
         } else {
             logmsg("library refresh failed: %s", j->err);
+        }
+    } else if (j->kind == J_DRIVES) {
+        app.drv_loading = 0;
+        /* the window was closed and opened for something else meanwhile */
+        if (!j->s1[0] && (app.drv_open == 1 || app.drv_open == 3) &&
+            (j->a != app.detail_id || strcmp(j->s2, app.d.opts[app.opt_sel].kind))) {
+            request_drives(NULL);
+            return;
+        }
+        if (j->ok) {
+            memcpy(app.drives, j->drives, sizeof app.drives);
+            app.ndrives = j->drives_n;
+            app.drv_shown_ms = SDL_GetTicks();
+            snprintf(app.drv_def, sizeof app.drv_def, "%s", j->drive_def);
+            snprintf(app.drv_def_label, sizeof app.drv_def_label, "%s", j->drive_def_label);
+            app.drv_sel = 0;
+            for (int i = 0; i < app.ndrives; i++)
+                if (!strcmp(app.drives[i].key, app.drv_def)) app.drv_sel = i;
+            app.have_n = j->have_n;
+            app.have_replace = j->have_replace;
+            snprintf(app.have, sizeof app.have, "%s", j->have);
+            if (app.drv_open == 3) {
+                /* updates and DLC have a single destination: ask only about the old file */
+                app.ndrives = 1;
+                app.drv_sel = 0;
+                snprintf(app.drives[0].path, sizeof app.drives[0].path, "/data/eglantineps5/updates");
+                if (app.have_n == 0) {
+                    app.drv_open = 0;
+                    app.dl_drive[0] = 0;
+                    app.dl_replace = 0;
+                    app.start_dl_queued = 1;
+                }
+            }
+            if (j->s1[0]) {
+                if (app.drv_open == 2) app.drv_open = 0;
+                snprintf(app.lib_note, sizeof app.lib_note, "Downloads now go to %s", app.drv_def_label);
+                app.lib_note_err = 0;
+                app.lib_note_ms = SDL_GetTicks();
+                logmsg("drives: default is now %s", app.drv_def);
+            }
+        } else {
+            snprintf(app.drv_err, sizeof app.drv_err, "%s", j->err[0] ? j->err : "could not read the drives");
+            logmsg("drives: %s", app.drv_err);
         }
     } else if (j->kind == J_LIB_DEL) {
         app.lib_confirm = 0;
@@ -2646,7 +2833,7 @@ static void draw_topbar(void) {
     int bw = ui_text_w(F_MED, "Action Man");
     int bx = 154 + bw + 14;
     char badge[32];
-    snprintf(badge, sizeof badge, "PS5  Β·  v%s", APP_VERSION);
+    snprintf(badge, sizeof badge, "PS5  ·  v%s", APP_VERSION);
     int ps5w = ui_text_w(F_TINY, badge) + 20;
     ui_round_rect_outline(bx, 36, ps5w, 26, 7, 1, 0x99FFFFFFu);
     ui_text_center(F_TINY, bx + ps5w / 2, 36 + (26 - ui_text_h(F_TINY)) / 2 - 1, badge, C_TEXT);
@@ -2671,54 +2858,54 @@ static void draw_topbar(void) {
         fmt_int_commas(app.catalog_count, num, sizeof num);
         if (app.crawling) {
             dot = C_AMBER;
-            snprintf(l1, sizeof l1, "SYNCING  Β·  PAGE %d / %d", app.crawl_page, app.crawl_pages);
+            snprintf(l1, sizeof l1, "SYNCING  ·  PAGE %d / %d", app.crawl_page, app.crawl_pages);
             if (app.crawl_retrying)
                 snprintf(l2, sizeof l2, "catalogue connection problem - retrying automatically");
             else
                 snprintf(l2, sizeof l2, "fetching the console catalogue");
         } else if (app.verifying && app.verify_pending > 0) {
             dot = C_AMBER;
-            snprintf(l1, sizeof l1, "ONLINE  Β·  %s GAMES", num);
-            snprintf(l2, sizeof l2, "checking game links on console  Β·  %d left", app.verify_pending);
+            snprintf(l1, sizeof l1, "ONLINE  ·  %s GAMES", num);
+            snprintf(l2, sizeof l2, "checking game links on console  ·  %d left", app.verify_pending);
         } else if (app.job_state[0] && !strcmp(app.job_state, "downloading") && app.job_total > 0) {
             dl_active = 1;
-            snprintf(l1, sizeof l1, "ONLINE  Β·  %s GAMES", num);
+            snprintf(l1, sizeof l1, "ONLINE  ·  %s GAMES", num);
             char eta[32] = "";
             fmt_eta(app.job_total - app.job_got, app.job_speed, eta, sizeof eta);
             if (eta[0])
-                snprintf(l2, sizeof l2, "downloading on console  Β·  %d%%  Β·  %s", (int)(100.0 * app.job_got / app.job_total), eta);
+                snprintf(l2, sizeof l2, "downloading on console  ·  %d%%  ·  %s", (int)(100.0 * app.job_got / app.job_total), eta);
             else
-                snprintf(l2, sizeof l2, "downloading on console  Β·  %d%%", (int)(100.0 * app.job_got / app.job_total));
+                snprintf(l2, sizeof l2, "downloading on console  ·  %d%%", (int)(100.0 * app.job_got / app.job_total));
         } else if (app.job_state[0] && !strcmp(app.job_state, "paused")) {
-            snprintf(l1, sizeof l1, "ONLINE  Β·  %s GAMES", num);
-            snprintf(l2, sizeof l2, "download paused  Β·  open Downloads to resume or cancel");
+            snprintf(l1, sizeof l1, "ONLINE  ·  %s GAMES", num);
+            snprintf(l2, sizeof l2, "download paused  ·  open Downloads to resume or cancel");
         } else {
-            snprintf(l1, sizeof l1, "ONLINE  Β·  %s GAMES", num);
+            snprintf(l1, sizeof l1, "ONLINE  ·  %s GAMES", num);
             if (app.free_known && app.free_bytes > 0) {
                 char fb[24];
                 fmt_bytes(app.free_bytes, fb, sizeof fb);
-                snprintf(l2, sizeof l2, "playable catalogue Β· links resolved on console  Β·  %s free", fb);
+                snprintf(l2, sizeof l2, "playable catalogue · links resolved on console  ·  %s free", fb);
             } else {
-                snprintf(l2, sizeof l2, "playable catalogue Β· links resolved on console");
+                snprintf(l2, sizeof l2, "playable catalogue · links resolved on console");
             }
         }
     } else {
         dot = C_RED2;
-        snprintf(l1, sizeof l1, "STARTING SERVICEβ€¦");
-        snprintf(l2, sizeof l2, "console service Β· port 34279");
+        snprintf(l1, sizeof l1, "STARTING SERVICE…");
+        snprintf(l2, sizeof l2, "console service · port 34279");
     }
     {
         char usuf[96] = "";
         if (!strcmp(app.upd_state, "ready") && app.upd_version[0])
-            snprintf(usuf, sizeof usuf, "  Β·  update %s ready", app.upd_version);
+            snprintf(usuf, sizeof usuf, "  ·  update %s ready", app.upd_version);
         else if (!strcmp(app.upd_state, "downloading") && app.upd_version[0])
-            snprintf(usuf, sizeof usuf, "  Β·  downloading update %s", app.upd_version);
+            snprintf(usuf, sizeof usuf, "  ·  downloading update %s", app.upd_version);
         else if (!strcmp(app.upd_state, "extracting") && app.upd_version[0])
-            snprintf(usuf, sizeof usuf, "  Β·  unpacking update %s", app.upd_version);
+            snprintf(usuf, sizeof usuf, "  ·  unpacking update %s", app.upd_version);
         else if (!strcmp(app.upd_state, "available") && app.upd_version[0])
-            snprintf(usuf, sizeof usuf, "  Β·  update %s available", app.upd_version);
+            snprintf(usuf, sizeof usuf, "  ·  update %s available", app.upd_version);
         else if (!strcmp(app.upd_state, "checking"))
-            snprintf(usuf, sizeof usuf, "  Β·  checking for updates");
+            snprintf(usuf, sizeof usuf, "  ·  checking for updates");
         if (usuf[0]) strncat(l2, usuf, sizeof l2 - strlen(l2) - 1);
     }
     int w1 = ui_text_w(F_SM, l1);
@@ -2847,7 +3034,7 @@ static void draw_service_starting(void) {
         ui_text_center(F_SMALL, 960, app.svc_err[0] ? 578 : 560, app.conn_err, C_TEXT3);
     {
         char lb[420];
-        snprintf(lb, sizeof lb, "app log: %s  Β·  service log: /data/switchstore/service.log", log_path());
+        snprintf(lb, sizeof lb, "app log: %s  ·  service log: /data/switchstore/service.log", log_path());
         ui_text_center(F_SMALL, 960, 640, lb, C_MUTED);
     }
     hint_t hints[] = {
@@ -2886,14 +3073,14 @@ static void draw_catalog(void) {
     } else if (app.n > 0 && app.n < app.total) {
         char loaded[32];
         fmt_int_commas(app.n, loaded, sizeof loaded);
-        snprintf(sub, sizeof sub, "%s games  Β·  %s loaded so far", num, loaded);
+        snprintf(sub, sizeof sub, "%s games  ·  %s loaded so far", num, loaded);
     } else {
         snprintf(sub, sizeof sub, "%s games", num);
     }
     ui_text_clip(F_SM, mx + 2, 184, 1120, sub, C_TEXT3);
 
     /* sort pill (Triangle cycles) */
-    const char* sort_lbl = app.sort_idx == 1 ? "Z β†’ A" : app.sort_idx == 2 ? "NEWEST" : "A β†’ Z";
+    const char* sort_lbl = app.sort_idx == 1 ? "Z → A" : app.sort_idx == 2 ? "NEWEST" : "A → Z";
     int pw = 238, ph = 52, px = 1820 - pw, py = 132;
     ui_round_rect(px, py, pw, ph, 26, C_FIELD);
     ui_round_rect_outline(px, py, pw, ph, 26, 1, 0x22FFFFFFu);
@@ -2915,7 +3102,7 @@ static void draw_catalog(void) {
         else ui_text(F_SM, qx + 52, py + (ph - ui_text_h(F_SM)) / 2 - 1, "Press L3 to search", C_TEXT3);
     }
     if (app.cat_pending && app.n > 0)
-        ui_text_right(F_SMALL, 1820, 192, "Loading moreβ€¦", C_TEXT3);
+        ui_text_right(F_SMALL, 1820, 192, "Loading more…", C_TEXT3);
 
     hint_t hints[8];
     int nh = 0;
@@ -3012,15 +3199,15 @@ static void draw_catalog(void) {
             uint32_t l2col = C_TEXT3;
             if (app.job_id > 0 && app.job_wp == it->id && app.job_state[0] && !job_terminal(app.job_state)) {
                 if (!strcmp(app.job_state, "browser"))
-                    snprintf(line2, sizeof line2, "Resolving linkβ€¦");
+                    snprintf(line2, sizeof line2, "Resolving link…");
                 else if (!strcmp(app.job_state, "downloading")) {
                     int pct = app.job_total > 0 ? (int)(100.0 * app.job_got / app.job_total) : 0;
                     char eta[32] = "";
                     fmt_eta(app.job_total - app.job_got, app.job_speed, eta, sizeof eta);
-                    if (eta[0]) snprintf(line2, sizeof line2, "Downloading  %d%%  Β·  %s", pct, eta);
+                    if (eta[0]) snprintf(line2, sizeof line2, "Downloading  %d%%  ·  %s", pct, eta);
                     else snprintf(line2, sizeof line2, "Downloading  %d%%", pct);
                 } else if (!strcmp(app.job_state, "extracting"))
-                    snprintf(line2, sizeof line2, "Unpackingβ€¦");
+                    snprintf(line2, sizeof line2, "Unpacking…");
                 else if (!strcmp(app.job_state, "paused"))
                     snprintf(line2, sizeof line2, "Paused");
                 l2col = C_TEXT2;
@@ -3179,7 +3366,7 @@ static void draw_option_row(int x, int y, int w, int h, option_t* o, int sel) {
 
     char sub[320];
     snprintf(sub, sizeof sub, "%s%s%s", o->label,
-             (o->filename[0] && strcasecmp(o->label, o->filename)) ? "  Β·  " : "",
+             (o->filename[0] && strcasecmp(o->label, o->filename)) ? "  ·  " : "",
              o->filename[0] && strcasecmp(o->label, o->filename) ? o->filename : "");
     int right_reserve = sel ? 200 : 24;
     int avail = (x + w - right_reserve) - hx;
@@ -3219,7 +3406,7 @@ static void draw_job_panel(int x, int y, int w, int h) {
 
     if (!strcmp(st, "browser")) {
         ui_text(F_TITLE, tx, ty, "Resolving link", C_TEXT);
-        ui_text_clip(F_SM, tx, ty + 44, innerw, app.job_msg[0] ? app.job_msg : "Resolving the download link automatically β€” no input needed.", C_TEXT2);
+        ui_text_clip(F_SM, tx, ty + 44, innerw, app.job_msg[0] ? app.job_msg : "Resolving the download link automatically — no input needed.", C_TEXT2);
         ui_text_clip(F_SMALL, tx, ty + 82, innerw, "The signed download link is being fetched now; the download starts by itself.", C_TEXT3);
         if (app.dialog_failed)
             ui_text_clip(F_SMALL, tx, ty + 110, innerw, "The browser window could not open on this console.", C_RED2);
@@ -3237,10 +3424,10 @@ static void draw_job_panel(int x, int y, int w, int h) {
             char sp[32], eta[32] = "";
             fmt_bytes(app.job_speed, sp, sizeof sp);
             fmt_eta(app.job_total - app.job_got, app.job_speed, eta, sizeof eta);
-            snprintf(line, sizeof line, "%s  Β·  %s / %s  Β·  %s/s%s%s", app.job_saved[0] ? app.job_saved : "Downloading",
-                     a, b, sp, eta[0] ? "  Β·  " : "", eta);
+            snprintf(line, sizeof line, "%s  ·  %s / %s  ·  %s/s%s%s", app.job_saved[0] ? app.job_saved : "Downloading",
+                     a, b, sp, eta[0] ? "  ·  " : "", eta);
         } else {
-            snprintf(line, sizeof line, "%s  Β·  %s / %s", app.job_saved[0] ? app.job_saved : "Downloading", a, b);
+            snprintf(line, sizeof line, "%s  ·  %s / %s", app.job_saved[0] ? app.job_saved : "Downloading", a, b);
         }
         ui_text_clip(F_SMALL, tx, y + 132, innerw, line, C_TEXT3);
     } else if (!strcmp(st, "extracting")) {
@@ -3257,8 +3444,8 @@ static void draw_job_panel(int x, int y, int w, int h) {
         fmt_bytes(app.job_total, b, sizeof b);
         char eta[32] = "";
         fmt_eta(app.job_total - app.job_got, app.job_speed, eta, sizeof eta);
-        snprintf(line, sizeof line, "%s  Β·  %s / %s%s%s", app.job_saved[0] ? app.job_saved : "Unpacking", a, b,
-                 eta[0] ? "  Β·  " : "", eta);
+        snprintf(line, sizeof line, "%s  ·  %s / %s%s%s", app.job_saved[0] ? app.job_saved : "Unpacking", a, b,
+                 eta[0] ? "  ·  " : "", eta);
         ui_text_clip(F_SMALL, tx, y + 132, innerw, line, C_TEXT3);
     } else if (!strcmp(st, "paused")) {
         ui_text(F_TITLE, tx, ty, "Paused", C_AMBER);
@@ -3270,14 +3457,14 @@ static void draw_job_panel(int x, int y, int w, int h) {
         char a[32], b[32];
         fmt_bytes(app.job_got, a, sizeof a);
         fmt_bytes(app.job_total, b, sizeof b);
-        snprintf(line, sizeof line, "%s  Β·  %s / %s  Β·  Cross to resume  Β·  Circle to cancel",
+        snprintf(line, sizeof line, "%s  ·  %s / %s  ·  Cross to resume  ·  Circle to cancel",
                  app.job_saved[0] ? app.job_saved : "Download", a, b);
         ui_text_clip(F_SMALL, tx, y + 132, innerw, line, C_TEXT3);
     } else if (!strcmp(st, "done")) {
         ui_text(F_TITLE, tx, ty, "In Eglantine", C_GREEN);
-        ui_text(F_SM, tx, ty + 44, "Reopen EglantinePS5 and open its Library β€” the game is there.", C_TEXT2);
+        ui_text(F_SM, tx, ty + 44, "Reopen EglantinePS5 and open its Library.", C_TEXT2);
         if (app.job_saved[0]) ui_text_clip(F_SMALL, tx, ty + 86, innerw, app.job_saved, C_TEXT3);
-        ui_text(F_SMALL, tx, ty + 116, "Games: /data/eglantineps5/roms  Β·  Updates & DLC: /data/eglantineps5/updates", C_TEXT3);
+        ui_text_clip(F_SMALL, tx, ty + 116, innerw, app.job_msg, C_TEXT3);
     } else if (!strcmp(st, "failed")) {
         ui_text(F_TITLE, tx, ty, "Download failed", C_RED2);
         ui_text_wrap(F_SM, tx, ty + 44, innerw, 2, app.job_err[0] ? app.job_err : app.job_msg, C_TEXT2);
@@ -3286,7 +3473,7 @@ static void draw_job_panel(int x, int y, int w, int h) {
         ui_text(F_TITLE, tx, ty, "Cancelled", C_TEXT2);
         ui_text(F_SM, tx, ty + 44, "Press Cross on a download option to start again.", C_TEXT3);
     } else {
-        ui_text(F_SM, tx, ty + 16, app.job_msg[0] ? app.job_msg : "Startingβ€¦", C_TEXT3);
+        ui_text(F_SM, tx, ty + 16, app.job_msg[0] ? app.job_msg : "Starting…", C_TEXT3);
     }
 }
 
@@ -3297,6 +3484,84 @@ static int draw_chip(int x, int y, const char* text, uint32_t fg) {
     ui_round_rect_outline(x, y, w, h, 17, 1, 0x24FFFFFFu);
     ui_text(F_SMALL, x + 15, y + (h - ui_text_h(F_SMALL)) / 2 - 1, text, fg);
     return w;
+}
+
+/* Destination window, used before a download and for the general default. */
+static void draw_drives(void) {
+    if (app.drv_open == 3 && app.ndrives == 0 && !app.drv_err[0]) return; /* still checking */
+    const int have = app.have_n > 0 && app.drv_open != 2;
+    const int rows = app.ndrives > 0 ? app.ndrives : 1;
+    const int vis = rows > 6 ? 6 : rows;
+    const int rh = 84, gap = 10;
+    const int pw = 1100, ph = 250 + vis * (rh + gap) + (have ? 76 : 0);
+    const int px = (1920 - pw) / 2, py = (1000 - ph) / 2;
+    const int ix = px + 48, iw = pw - 96;
+    ui_rect(0, 0, 1920, 1080, 0xCC050506u);
+    ui_round_rect_grad(px, py, pw, ph, 28, 0xFF1E1E23u, 0xFF0F0F12u);
+    ui_round_rect_outline(px, py, pw, ph, 28, 1, 0x38FFFFFFu);
+    ui_text(F_TINY, ix, py + 34, app.drv_open == 2 ? "SETTINGS" : "DOWNLOAD", C_RED2);
+    ui_text(F_H1, ix, py + 56, app.drv_open == 2 ? "Default download drive" : app.drv_open == 3 ? "Download again?" : "Where to download?", C_TEXT);
+
+    int def_here = 0;
+    for (int i = 0; i < app.ndrives; i++)
+        if (!strcmp(app.drives[i].key, app.drv_def)) def_here = 1;
+    const int y0 = py + 136 + (have ? 76 : 0);
+    if (have) {
+        ui_text_clip(F_SM, ix, py + 130, iw, app.have, C_AMBER);
+        ui_text_clip(F_SM, ix, py + 162, iw,
+                     app.have_replace ? "Replace deletes the old file as soon as the download starts, to use its space."
+                                      : "Its title ID cannot be confirmed, so it will not be deleted.",
+                     C_TEXT2);
+    }
+    if (app.ndrives == 0) {
+        ui_text_clip(F_MED, ix, y0 + 24, iw, app.drv_err[0] ? app.drv_err : "Looking for drives...",
+                     app.drv_err[0] ? C_RED2 : C_TEXT2);
+    }
+    int first = app.drv_sel >= vis ? app.drv_sel - vis + 1 : 0;
+    for (int r = 0; r < vis && first + r < app.ndrives; r++) {
+        drive_item_t* d = &app.drives[first + r];
+        int sel = first + r == app.drv_sel, y = y0 + r * (rh + gap);
+        if (sel) draw_focus_glow(ix, y, iw, rh, 16);
+        ui_round_rect_grad(ix, y, iw, rh, 16, sel ? 0xFF23232Au : 0xFF1B1B20u, 0xFF111113u);
+        ui_round_rect_outline(ix, y, iw, rh, 16, sel ? 2 : 1, sel ? 0xFFFFFFFFu : C_LINE);
+        char name[64], fb[32] = "", sp[48] = "";
+        snprintf(name, sizeof name, "%s%s", d->label, !strcmp(d->key, app.drv_def) ? "  (default)" : "");
+        ui_text(F_MED, ix + 24, y + 12, name, C_TEXT);
+        ui_text_clip(F_SMALL, ix + 24, y + 48, iw - 300, d->path, C_TEXT3);
+        if (d->free_b >= 0) {
+            fmt_bytes(d->free_b, fb, sizeof fb);
+            snprintf(sp, sizeof sp, "%s free", fb);
+            ui_text_right(F_MED, ix + iw - 24, y + (rh - ui_text_h(F_MED)) / 2 - 1, sp, C_TEXT2);
+        }
+    }
+
+    const char* note = "Updates and DLC always go to console storage: EglantinePS5 reads them only there.";
+    uint32_t nc = C_TEXT3;
+    char miss[160];
+    if (app.ndrives > 0 && app.drv_err[0]) {
+        note = app.drv_err;
+        nc = C_RED2;
+    } else if (app.ndrives > 0 && !strncmp(app.drives[app.drv_sel].key, "ext", 3)) {
+        note = "EglantinePS5 shows these games only if its Game files folder is on this drive.";
+        nc = C_AMBER;
+    } else if (app.ndrives > 0 && !def_here && app.drv_open != 3) {
+        snprintf(miss, sizeof miss, "Your default, %s, is not connected. Choose another drive.", app.drv_def_label);
+        note = miss;
+        nc = C_AMBER;
+    }
+    ui_text_wrap(F_SM, ix, py + ph - 96, iw, 2, note, nc);
+
+    hint_t hints[4];
+    int nh = 0;
+    if (app.ndrives > 0)
+        hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, app.drv_open == 2 ? "Use this drive" : !have ? "Download here"
+                                                    : app.have_replace ? "Download and replace" : "Download anyway"};
+    if (app.ndrives > 0 && have && app.have_replace) hints[nh++] = (hint_t){BTN_SQUARE, BTN_NONE, "Keep both"};
+    else if (app.drv_err[0])
+        hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Try again"};
+    if (app.ndrives > 1) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Choose drive"};
+    hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Back"};
+    draw_hints(hints, nh);
 }
 
 static void draw_detail(void) {
@@ -3329,7 +3594,7 @@ static void draw_detail(void) {
     int th = ui_text_wrap(F_H1, x, ty, w, 2, d->title, C_TEXT);
     int my = ty + th + 8;
 
-    /* meta chips: date Β· format Β· source */
+    /* meta chips: date · format · source */
     {
         char pd[32];
         pretty_date(d->date, pd, sizeof pd);
@@ -3354,7 +3619,7 @@ static void draw_detail(void) {
         int ph = 86;
         ui_round_rect(x, list_y, w, ph, 16, C_FIELD);
         int loading = (app.detail_pending == d->id || app.detail_need == d->id);
-        const char* msg = loading ? "Loading the download linksβ€¦"
+        const char* msg = loading ? "Loading the download links…"
                           : d->err[0] ? d->err
                                       : "No console-downloadable links on this game's page.";
         uint32_t mc = (d->err[0] && !loading) ? C_AMBER : C_TEXT2;
@@ -3382,6 +3647,10 @@ static void draw_detail(void) {
     if (app.job_state[0]) draw_job_panel(x, 808, w, 174);
 
     if (app.dialog_active) return;
+    if (app.drv_open) {
+        draw_drives();
+        return;
+    }
 
     hint_t hints[6];
     int nh = 0;
@@ -3395,7 +3664,7 @@ static void draw_detail(void) {
     } else {
         int loading_opts = (app.detail_pending == d->id || app.detail_need == d->id);
         const char* cross_lbl = (app.start_dl_queued || app.job_post_pending)
-                                    ? "Startingβ€¦"
+                                    ? "Starting…"
                                     : (d->nopts == 0 && !loading_opts ? "Retry" : "Download");
         hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, cross_lbl};
         if (d->nopts > 0) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Choose link"};
@@ -3441,7 +3710,7 @@ static void rescan_egl(void) {
 static void open_library(void) {
     app.screen = SCR_LIBRARY;
     app.lib_confirm = 0;
-    rescan_egl();
+    if (!app.online) rescan_egl(); /* the service also lists the other drives */
     app.lib_last_poll = 0; /* force a fresh /api/library request */
 }
 
@@ -3475,18 +3744,16 @@ static void draw_library_confirm(void) {
     ui_round_rect_outline(px, py, pw, ph, 28, 1, 0x38FFFFFFu);
     const int ix = px + 56, iw = pw - 112;
     int deleting = app.lib_confirm == 2;
-    ui_text(F_TINY, ix, py + 38, "LIBRARY  Β·  DELETE FILE", C_RED2);
-    ui_text(F_H1, ix, py + 60, deleting ? "Deletingβ€¦" : "Delete this file?", C_TEXT);
+    ui_text(F_TINY, ix, py + 38, "LIBRARY  ·  DELETE FILE", C_RED2);
+    ui_text(F_H1, ix, py + 60, deleting ? "Deleting…" : "Delete this file?", C_TEXT);
 
     ui_round_rect(ix, py + 146, iw, 88, 16, 0x14FFFFFFu);
     ui_round_rect_outline(ix, py + 146, iw, 88, 16, 1, 0x22FFFFFFu);
-    ui_text_clip(F_MED, ix + 24, py + 146 + (88 - ui_text_h(F_MED)) / 2 - 1, iw - 48, app.lib_del_name, C_TEXT);
+    ui_text_clip(F_MED, ix + 24, py + 146 + (88 - ui_text_h(F_MED)) / 2 - 1, iw - 48, app.lib_del_label, C_TEXT);
 
     char sub[300];
-    const char* dir = !strcmp(app.lib_del_dir, "updates") ? "updates" : "roms";
-    snprintf(sub, sizeof sub,
-             "It will be removed from /data/eglantineps5/%s. EglantinePS5 will no longer see it and this cannot be undone.",
-             dir);
+    snprintf(sub, sizeof sub, "It will be removed from %s%s. EglantinePS5 will no longer see it and this cannot be undone.",
+             app.lib_del_drive[0] ? app.lib_del_drive : "/data/eglantineps5/", app.lib_del_drive[0] ? "" : app.lib_del_dir);
     ui_text_wrap(F_SM, ix, py + 252, iw, 2, sub, C_TEXT3);
 
     if (!deleting) {
@@ -3518,15 +3785,70 @@ static void draw_library_confirm(void) {
     draw_hints(hints, nh);
 }
 
+/* Title id in a file name. Returns the id shared by a game, its update and its
+   DLC (0 = none); kind: 0 game, 1 update, 2 DLC. */
+static unsigned long long egl_title(const egl_entry_t* e, int* kind) {
+    unsigned long long id = e->id ? e->id : name_title_id(e->name);
+    *kind = !(id & 0xFFF) ? 0 : (id & 0xFFF) == 0x800 ? 1 : 2;
+    return id & ~0x1FFFULL;
+}
+
+/* Version in a "[v393216]" or "[393216]" tag, -1 when the name has none. */
+static long egl_version(const char* name) {
+    for (const char* p = strchr(name, '['); p; p = strchr(p + 1, '[')) {
+        int tagged = p[1] == 'v' || p[1] == 'V';
+        const char* s = p + 1 + tagged;
+        if (*s < '0' || *s > '9') continue;
+        char* end;
+        long long v = strtoll(s, &end, 10);
+        if (*end != ']' || v > 0xFFFFFFFFLL) continue;
+        if (tagged || (v && v % 65536 == 0)) return (long)v;
+    }
+    return -1;
+}
+
+/* What the library has for a row: a game's update and DLC; for an update/DLC,
+   whether its game is missing or a newer update is there too. Empty when the
+   file name has no title id. */
+static uint32_t egl_extras(const egl_entry_t* e, int is_upd, char* out, size_t cap) {
+    int own, kind, upd = 0, dlc = 0, has_game = 0;
+    long ver = -1;
+    out[0] = 0;
+    unsigned long long id = egl_title(e, &own);
+    if (!id) return C_TEXT3;
+    for (int i = 0; i < g_egl_upd_n; i++) {
+        if (egl_title(&g_egl_upd[i], &kind) != id) continue;
+        if (kind == 2) { dlc++; continue; }
+        long v = egl_version(g_egl_upd[i].name);
+        if (v > ver) ver = v;
+        upd++;
+    }
+    if (is_upd) {
+        for (int i = 0; i < g_egl_roms_n; i++)
+            if (egl_title(&g_egl_roms[i], &kind) == id) has_game = 1;
+        long mine = egl_version(e->name);
+        if (!has_game) snprintf(out, cap, "Game not found");
+        else if (own == 1 && mine >= 0 && mine < ver) snprintf(out, cap, "Older update");
+        return C_AMBER;
+    }
+    char u[32] = "";
+    if (upd > 1) snprintf(u, sizeof u, "%d updates", upd);
+    else if (upd && ver >= 0) snprintf(u, sizeof u, "Update v%ld", ver);
+    else if (upd) snprintf(u, sizeof u, "Update");
+    if (dlc) snprintf(out, cap, "%s%s%d DLC", u, upd ? " + " : "", dlc);
+    else snprintf(out, cap, "%s", u);
+    return upd > 1 ? C_AMBER : C_GREEN;
+}
+
 static void draw_library(void) {
     draw_background();
     draw_topbar();
     ui_round_rect(82, 144, 4, 30, 2, C_RED);
     ui_text(F_H1, 100, 126, "Library", C_TEXT);
-    ui_text(F_SM, 102, 188, "EglantinePS5  Β·  Games: /data/eglantineps5/roms  Β·  Updates & DLC: /data/eglantineps5/updates", C_TEXT3);
+    ui_text(F_SM, 102, 188, "Games from every connected drive. Updates & DLC: /data/eglantineps5/updates", C_TEXT3);
     if (app.upd_apply_sent) {
         char up[220];
-        snprintf(up, sizeof up, "Auto-update  Β·  installing %s  Β·  the app will restart",
+        snprintf(up, sizeof up, "Auto-update  ·  installing %s  ·  the app will restart",
                  app.upd_version[0] ? app.upd_version : "update");
         ui_text(F_SM, 102, 214, up, C_GREEN);
     } else if (!strcmp(app.upd_state, "ready") || !strcmp(app.upd_state, "downloading") ||
@@ -3534,10 +3856,10 @@ static void draw_library(void) {
                !strcmp(app.upd_state, "available")) {
         char up[220];
         if (app.upd_version[0])
-            snprintf(up, sizeof up, "Auto-update  Β·  %s  Β·  %s",
+            snprintf(up, sizeof up, "Auto-update  ·  %s  ·  %s",
                      app.upd_msg[0] ? app.upd_msg : app.upd_state, app.upd_version);
         else
-            snprintf(up, sizeof up, "Auto-update  Β·  %s", app.upd_msg[0] ? app.upd_msg : app.upd_state);
+            snprintf(up, sizeof up, "Auto-update  ·  %s", app.upd_msg[0] ? app.upd_msg : app.upd_state);
         ui_text(F_SM, 102, 214, up, C_AMBER);
     }
 
@@ -3586,7 +3908,7 @@ static void draw_library(void) {
         char tb[32];
         fmt_bytes(total, tb, sizeof tb);
         char line[96];
-        snprintf(line, sizeof line, "%d file%s  Β·  %s", n, n == 1 ? "" : "s", tb);
+        snprintf(line, sizeof line, "%d file%s  ·  %s", n, n == 1 ? "" : "s", tb);
         ui_text_right(F_SM, 1820, trow, line, C_TEXT3);
     }
 
@@ -3636,7 +3958,18 @@ static void draw_library(void) {
             ui_text_right(F_MED, rx + rw - 26, y + (rh - ui_text_h(F_MED)) / 2 - 1, sz, is_sel ? C_TEXT : C_TEXT2);
             int name_w = rw - 40 - 26 - sw - 30;
             if (name_w < 120) name_w = 120;
-            ui_text_clip(F_BODY, rx + 34, y + (rh - ui_text_h(F_BODY)) / 2 - 1, name_w, e->name, C_TEXT);
+            if (e->drive[0]) {
+                int dw = ui_text_w(F_SMALL, e->drive);
+                ui_text_right(F_SMALL, rx + rw - 26 - sw - 30, y + (rh - ui_text_h(F_SMALL)) / 2 - 1, e->drive, C_TEXT3);
+                name_w -= dw + 30;
+            }
+            char extras[40], label[420];
+            uint32_t ecol = egl_extras(e, sec, extras, sizeof extras);
+            if (extras[0]) {
+                ui_text_right(F_SMALL, rx + 34 + name_w, y + (rh - ui_text_h(F_SMALL)) / 2 - 1, extras, ecol);
+                name_w -= ui_text_w(F_SMALL, extras) + 30;
+            }
+            ui_text_clip(F_BODY, rx + 34, y + (rh - ui_text_h(F_BODY)) / 2 - 1, name_w, egl_label(e, label, sizeof label), C_TEXT);
         }
 
         /* scroll rail: position in the section + how many rows are on screen */
@@ -3655,12 +3988,17 @@ static void draw_library(void) {
         draw_library_confirm();
         return;
     }
+    if (app.drv_open) {
+        draw_drives();
+        return;
+    }
 
-    hint_t hints[8];
+    hint_t hints[9];
     int nh = 0;
     hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Delete file"};
     if (n > 0) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Select"};
     hints[nh++] = (hint_t){BTN_L1, BTN_R1, "Section"};
+    hints[nh++] = (hint_t){BTN_TRIANGLE, BTN_NONE, "Download drive"};
     if (n > LIB_VIS_ROWS) hints[nh++] = (hint_t){BTN_L2, BTN_R2, "Page"};
     hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Back"};
     hints[nh++] = (hint_t){BTN_SQUARE, BTN_NONE, "Downloads"};
@@ -3699,10 +4037,10 @@ static void draw_update_prompt(void) {
 
         char sub[240];
         if (ready)
-            snprintf(sub, sizeof sub, "You are on v%s  Β·  %s is downloaded and waiting to be installed",
+            snprintf(sub, sizeof sub, "You are on v%s  ·  %s is downloaded and waiting to be installed",
                      APP_VERSION, vtag);
         else
-            snprintf(sub, sizeof sub, "You are on v%s  Β·  %s is available from GitHub", APP_VERSION, vtag);
+            snprintf(sub, sizeof sub, "You are on v%s  ·  %s is available from GitHub", APP_VERSION, vtag);
         ui_text_clip(F_SM, ix, py + 134, iw, sub, C_TEXT3);
         ui_rect(ix, py + 176, iw, 1, C_LINE2);
 
@@ -3773,19 +4111,19 @@ static void draw_update_prompt(void) {
     unsigned int apply_age = (app.upd_apply_sent && app.upd_apply_at)
                                  ? (unsigned int)(SDL_GetTicks() - app.upd_apply_at) : 0;
     if (app.upd_apply_sent && apply_age > 15000u)
-        snprintf(sub, sizeof sub, "Update files are installed  Β·  if Action Man didn't restart, close it and open it again");
+        snprintf(sub, sizeof sub, "Update files are installed  ·  if Action Man didn't restart, close it and open it again");
     else if (app.upd_apply_sent)
-        snprintf(sub, sizeof sub, "%s is installing  Β·  Action Man will restart in a moment", vtag);
+        snprintf(sub, sizeof sub, "%s is installing  ·  Action Man will restart in a moment", vtag);
     else if (ready)
-        snprintf(sub, sizeof sub, "%s is downloaded  Β·  waiting for active downloads to finish, then installing", vtag);
+        snprintf(sub, sizeof sub, "%s is downloaded  ·  waiting for active downloads to finish, then installing", vtag);
     else if (!strcmp(state, "extracting"))
-        snprintf(sub, sizeof sub, "Unpacking %s  Β·  the app will restart automatically", vtag);
+        snprintf(sub, sizeof sub, "Unpacking %s  ·  the app will restart automatically", vtag);
     else if (!strcmp(state, "downloading"))
-        snprintf(sub, sizeof sub, "Fetching %s from GitHub  Β·  the app will restart automatically", vtag);
+        snprintf(sub, sizeof sub, "Fetching %s from GitHub  ·  the app will restart automatically", vtag);
     else if (!strcmp(state, "error"))
         snprintf(sub, sizeof sub, "%s could not be installed", vtag);
     else
-        snprintf(sub, sizeof sub, "Starting the %s downloadβ€¦", vtag);
+        snprintf(sub, sizeof sub, "Starting the %s download…", vtag);
     ui_text_clip(F_SM, ix, py + 134, iw, sub, C_TEXT3);
     ui_rect(ix, py + 176, iw, 1, C_LINE2);
 
@@ -3818,18 +4156,18 @@ static void draw_update_prompt(void) {
             char a[32], b[32];
             fmt_bytes(app.upd_got, a, sizeof a);
             fmt_bytes(app.upd_total, b, sizeof b);
-            snprintf(line, sizeof line, "%s / %s  Β·  %d%%", a, b, pct);
+            snprintf(line, sizeof line, "%s / %s  ·  %d%%", a, b, pct);
         } else if (app.upd_apply_sent) {
             snprintf(line, sizeof line, "%s", apply_age > 15000u ? "Close and reopen Action Man to finish"
-                                                                  : "Launching the updaterβ€¦");
+                                                                  : "Launching the updater…");
         } else if (ready) {
-            snprintf(line, sizeof line, "Ready to install β€” waiting for downloads to finish");
+            snprintf(line, sizeof line, "Ready to install — waiting for downloads to finish");
         } else if (!strcmp(state, "extracting")) {
-            snprintf(line, sizeof line, "Unpacking the update packageβ€¦");
+            snprintf(line, sizeof line, "Unpacking the update package…");
         } else if (!strcmp(state, "downloading")) {
             snprintf(line, sizeof line, "%d%%", pct < 0 ? 0 : pct);
         } else {
-            snprintf(line, sizeof line, "Starting downloadβ€¦");
+            snprintf(line, sizeof line, "Starting download…");
         }
         ui_text(F_SM, bx, by + 36, line, C_TEXT2);
     }
@@ -3865,6 +4203,10 @@ static const char* dl_state_label(const char* st) {
     return "Queued";
 }
 
+static int dl_is_active(const char* st) {
+    return strcmp(st, "done") && strcmp(st, "failed") && strcmp(st, "cancelled");
+}
+
 static void draw_downloads(void) {
     draw_background();
     draw_topbar();
@@ -3872,9 +4214,9 @@ static void draw_downloads(void) {
     ui_text(F_H1, 100, 126, "Downloads", C_TEXT);
     char sub[200];
     if (app.ndl_active > 0)
-        snprintf(sub, sizeof sub, "%d active  Β·  %d in this session  Β·  resolved and downloaded straight on the console", app.ndl_active, app.ndl);
+        snprintf(sub, sizeof sub, "%d active  ·  %d in this session  ·  resolved and downloaded straight on the console", app.ndl_active, app.ndl);
     else
-        snprintf(sub, sizeof sub, "%d in this session  Β·  downloads are resolved and saved straight into EglantinePS5", app.ndl);
+        snprintf(sub, sizeof sub, "%d in this session  ·  downloads are resolved and saved straight into EglantinePS5", app.ndl);
     ui_text(F_SM, 102, 188, sub, C_TEXT3);
     if (app.ndl > 0) {
         int nact = 0, npause = 0, ndone = 0, nfail = 0;
@@ -3887,7 +4229,7 @@ static void draw_downloads(void) {
             else nact++;
         }
         char sm[160];
-        snprintf(sm, sizeof sm, "%d active  Β·  %d paused  Β·  %d done  Β·  %d failed", nact, npause, ndone, nfail);
+        snprintf(sm, sizeof sm, "%d active  ·  %d paused  ·  %d done  ·  %d failed", nact, npause, ndone, nfail);
         ui_text_right(F_SM, 1820, 136, sm, C_TEXT3);
     }
 
@@ -3983,29 +4325,29 @@ static void draw_downloads(void) {
                 if (d->total > 0 && d->speed > 0) {
                     char sp[32];
                     fmt_bytes(d->speed, sp, sizeof sp);
-                    snprintf(line, sizeof line, "%s  Β·  %s / %s  Β·  %s/s%s%s%s%s", d->saved[0] ? d->saved : "Downloading", a, b, sp,
-                             eta[0] ? "  Β·  " : "", eta,
-                             d->host[0] ? "  Β·  " : "", d->host);
+                    snprintf(line, sizeof line, "%s  ·  %s / %s  ·  %s/s%s%s%s%s", d->saved[0] ? d->saved : "Downloading", a, b, sp,
+                             eta[0] ? "  ·  " : "", eta,
+                             d->host[0] ? "  ·  " : "", d->host);
                 } else {
-                    snprintf(line, sizeof line, "%s  Β·  %s / %s%s%s", d->saved[0] ? d->saved : "Downloading", a, b,
-                             d->host[0] ? "  Β·  " : "", d->host);
+                    snprintf(line, sizeof line, "%s  ·  %s / %s%s%s", d->saved[0] ? d->saved : "Downloading", a, b,
+                             d->host[0] ? "  ·  " : "", d->host);
                 }
             } else if (!strcmp(d->state, "extracting")) {
                 char a[32], b[32], eta[32] = "";
                 fmt_bytes(d->got, a, sizeof a);
                 fmt_bytes(d->total, b, sizeof b);
                 fmt_eta(d->total - d->got, d->speed, eta, sizeof eta);
-                snprintf(line, sizeof line, "Unpacking %s  Β·  %s / %s%s%s", d->saved[0] ? d->saved : "archive", a, b,
-                         eta[0] ? "  Β·  " : "", eta);
+                snprintf(line, sizeof line, "Unpacking %s  ·  %s / %s%s%s", d->saved[0] ? d->saved : "archive", a, b,
+                         eta[0] ? "  ·  " : "", eta);
             } else if (!strcmp(d->state, "paused")) {
                 char a[32], b[32];
                 fmt_bytes(d->got, a, sizeof a);
                 fmt_bytes(d->total, b, sizeof b);
-                snprintf(line, sizeof line, "Paused  Β·  %s / %s%s%s  Β·  Cross to resume  Β·  Triangle to cancel",
-                         a, b, d->host[0] ? "  Β·  " : "", d->host);
+                snprintf(line, sizeof line, "Paused  ·  %s / %s%s%s  ·  Cross to resume  ·  Triangle to cancel",
+                         a, b, d->host[0] ? "  ·  " : "", d->host);
             } else if (!strcmp(d->state, "done")) {
-                snprintf(line, sizeof line, "%s%s%s", d->saved[0] ? d->saved : "Saved", d->saved[0] ? "  Β·  " : "",
-                         "in EglantinePS5 β€” reopen its Library to play");
+                snprintf(line, sizeof line, "%s%s%s", d->saved[0] ? d->saved : "Saved", d->saved[0] ? "  ·  " : "",
+                         d->message);
             } else if (!strcmp(d->state, "failed")) {
                 snprintf(line, sizeof line, "%s", d->error[0] ? d->error : (d->message[0] ? d->message : "Download failed"));
             } else if (!strcmp(d->state, "cancelled")) {
@@ -4013,12 +4355,16 @@ static void draw_downloads(void) {
             } else {
                 snprintf(line, sizeof line, "%s", d->message[0] ? d->message : dl_state_label(d->state));
             }
+            if (d->drive[0] && dl_is_active(d->state)) {
+                size_t len = strlen(line);
+                snprintf(line + len, sizeof line - len, "  ·  to %s", d->drive);
+            }
             uint32_t lcol = !strcmp(d->state, "failed") ? C_RED2 : C_TEXT3;
             if (line[0]) ui_text_clip(F_SMALL, bx, y + 72, bw, line, lcol);
         }
         if (app.ndl > n || first > 0) {
             char more[96];
-            snprintf(more, sizeof more, "%d more  Β·  D-pad to scroll the list", app.ndl - n);
+            snprintf(more, sizeof more, "%d more  ·  D-pad to scroll the list", app.ndl - n);
             ui_text(F_SMALL, x + 8, y0 + n * (row_h + gap) + 2, more, C_TEXT3);
         }
     }
@@ -4038,6 +4384,7 @@ static void draw_downloads(void) {
         if (strcmp(st, "done") && strcmp(st, "failed") && strcmp(st, "cancelled"))
             hints[nh++] = (hint_t){BTN_TRIANGLE, BTN_NONE, "Cancel"};
         if (app.ndl > 1) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Select"};
+        if (app.ndl > app.ndl_active) hints[nh++] = (hint_t){BTN_R1, BTN_NONE, "Clear finished"};
     }
     hints[nh++] = (hint_t){BTN_OPTIONS, BTN_NONE, "Library"};
     draw_hints(hints, nh);
@@ -4203,6 +4550,7 @@ static void handle_downloads_input(void) {
     if (g_hits[PB_B]) { app.screen = SCR_CATALOG; return; }
     if (g_hits[PB_START]) { open_library(); return; }
     if (app.ndl <= 0) return;
+    if (g_hits[PB_R1] && app.ndl > app.ndl_active) { request_job_ctl(J_CLEAR, 1); return; }
     int sel = dl_selected_index();
     if (sel < 0) return;
     if (g_hits[PB_UP] && sel > 0) { sel--; app.dl_sel_id = app.dl[sel].id; }
@@ -4265,14 +4613,40 @@ static void handle_detail_input(void) {
             return;
         }
         if (app.opt_sel < 0 || app.opt_sel >= app.d.nopts) return;
-        /* Never drop the press just because a background status/job/cover
-           request currently owns the single request slot (or because a status
-           poll briefly flagged the service offline): queue it and the main loop
-           starts the download the moment the slot frees. */
-        app.start_dl_queued = 1;
-        logmsg("download requested (wp=%d opt=%d %s) - queued", app.detail_id, app.opt_sel,
-               app.d.opts[app.opt_sel].kind);
+        if (app.start_dl_queued || app.job_post_pending) return;
+        const char* kind = app.d.opts[app.opt_sel].kind;
+        if (strcmp(kind, "update") && strcmp(kind, "dlc")) {
+            open_drives(1); /* the download starts when a drive is chosen */
+            return;
+        }
+        open_drives(3); /* starts by itself unless there is already one */
     }
+}
+
+static void handle_drives_input(void) {
+    if (g_hits[PB_B]) { app.drv_open = 0; return; }
+    if (app.drv_loading) return;
+    if (app.ndrives == 0) {
+        if (g_hits[PB_A]) request_drives(NULL);
+        return;
+    }
+    if (g_hits[PB_DOWN] && app.drv_sel < app.ndrives - 1) app.drv_sel++;
+    if (g_hits[PB_UP] && app.drv_sel > 0) app.drv_sel--;
+    const int can = app.have_n > 0 && app.have_replace && app.drv_open != 2;
+    if (!g_hits[PB_A] && !(can && g_hits[PB_X])) return;
+    /* the second tap of a double press must not choose a drive */
+    if (SDL_GetTicks() - app.drv_shown_ms < 500) return;
+    const char* key = app.drives[app.drv_sel].key;
+    if (app.drv_open == 2) {
+        request_drives(key);
+        return;
+    }
+    snprintf(app.dl_drive, sizeof app.dl_drive, "%s", key);
+    app.dl_replace = can && g_hits[PB_A];
+    app.drv_open = 0;
+    app.start_dl_queued = 1;
+    logmsg("download requested (wp=%d opt=%d %s -> %s) - queued", app.detail_id, app.opt_sel,
+           app.d.opts[app.opt_sel].kind, key);
 }
 
 static void handle_library_input(void) {
@@ -4283,6 +4657,7 @@ static void handle_library_input(void) {
         if (g_hits[PB_B] || g_hits[PB_START]) { app.lib_confirm = 0; return; }
         return;
     }
+    if (g_hits[PB_Y] && app.online) { open_drives(2); return; }
     if (g_hits[PB_X]) { app.screen = SCR_DOWNLOADS; app.dl_last_poll = 0; return; }
     if (g_hits[PB_B] || g_hits[PB_START]) { app.screen = SCR_CATALOG; return; }
     if (g_hits[PB_L1] || g_hits[PB_R1] || g_hits[PB_LEFT] || g_hits[PB_RIGHT]) {
@@ -4304,8 +4679,10 @@ static void handle_library_input(void) {
     app.lib_sel[sec] = sel;
     if (g_hits[PB_A]) {
         egl_entry_t* e = sec ? &g_egl_upd[sel] : &g_egl_roms[sel];
-        snprintf(app.lib_del_dir, sizeof app.lib_del_dir, "%s", sec ? "updates" : "roms");
+        snprintf(app.lib_del_dir, sizeof app.lib_del_dir, "%s", e->dir[0] ? e->dir : sec ? "updates" : "roms");
+        snprintf(app.lib_del_drive, sizeof app.lib_del_drive, "%s", e->drive);
         snprintf(app.lib_del_name, sizeof app.lib_del_name, "%s", e->name);
+        egl_label(e, app.lib_del_label, sizeof app.lib_del_label);
         app.lib_confirm = 1;
     }
 }
@@ -4447,7 +4824,7 @@ static void update_download_flow(void) {
     }
 
     /* if the browser closed before the job finished (or failed to open), cancel
-       the waiting job once β€” not on every frame while the stale poll catches up */
+       the waiting job once — not on every frame while the stale poll catches up */
     if (in_browser && !app.dialog_active && app.job_dialog_attempted && app.job_id > 0 && !g_job &&
         !app.dialog_cancel_sent) {
         app.dialog_cancel_sent = 1;
@@ -4559,6 +4936,13 @@ int main(void) {
         if (g_lib_job && g_lib_job->done) {
             job_t* done_job = g_lib_job;
             g_lib_job = NULL;
+            __sync_synchronize();
+            consume_job(done_job);
+            free(done_job);
+        }
+        if (g_drives_job && g_drives_job->done) {
+            job_t* done_job = g_drives_job;
+            g_drives_job = NULL;
             __sync_synchronize();
             consume_job(done_job);
             free(done_job);
@@ -4758,7 +5142,8 @@ int main(void) {
         if (app.upd_prompt_open) {
             handle_update_prompt_input();
         } else if (!app.dialog_active) {
-            if (app.search_open) handle_search_input();
+            if (app.drv_open) handle_drives_input();
+            else if (app.search_open) handle_search_input();
             else if (app.screen == SCR_CATALOG) handle_catalog_input();
             else if (app.screen == SCR_DETAIL) handle_detail_input();
             else if (app.screen == SCR_DOWNLOADS) handle_downloads_input();
