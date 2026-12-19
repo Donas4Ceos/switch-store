@@ -511,19 +511,70 @@ for _ in range(100):
     if ks["state"] in ("done", "error"): break
     time.sleep(0.05)
 kp, kt = DATA / "egl/keys/prod.keys", DATA / "egl/keys/title.keys"
+ukp, ukt = DATA / "egl/user/keys/prod.keys", DATA / "egl/user/keys/title.keys"
 check("keys/fetch saves prod.keys and title.keys",
       ks["state"] == "done" and ks["prod"] and ks["title"] and kp.read_bytes() == PROD_BODY and kt.read_bytes() == TITLE_BODY, ks)
+check("keys/fetch syncs keys to EGL_USER_KEYS",
+      ukp.exists() and ukt.exists() and ukp.read_bytes() == PROD_BODY and ukt.read_bytes() == TITLE_BODY, (ukp.exists(), ukt.exists()))
+
+# merge_title_keys_files + parse_prod_keys_file anti-downgrade + JSON override
+NEW_PROD_12 = b"header_key = " + b"aa" * 32 + b"\nmaster_key_12 = " + b"12" * 16 + b"\n"
+OLD_PROD_05 = b"header_key = " + b"aa" * 32 + b"\nmaster_key_05 = " + b"05" * 16 + b"\n"
+TITLE_BODY_2 = b"02000000000000000000000000000000 = " + b"dd" * 16 + b"\n"
+FILES["/prod_old.keys"] = OLD_PROD_05
+FILES["/title_2.keys"] = TITLE_BODY_2
+kp.write_bytes(NEW_PROD_12)
+c_k, r_k = api("/api/keys/fetch", {
+    "force": True,
+    "prodUrl": "http://127.0.0.1:8099/prod_old.keys",
+    "titleUrl": "http://127.0.0.1:8099/title_2.keys",
+})
+check("keys/fetch accepts JSON input parameters", c_k == 200 and r_k.get("started") is True, (c_k, r_k))
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    if not ks.get("fetching") and ks["state"] in ("done", "error"): break
+    time.sleep(0.05)
+merged_tk = kt.read_bytes()
+check("keys/fetch keeps newer prod.keys (anti-downgrade)",
+      ks["state"] == "done" and kp.read_bytes() == NEW_PROD_12 and ks.get("maxMasterKey") == 0x12, ks)
+check("keys/fetch merges title.keys without losing existing entries",
+      TITLE_BODY.strip() in merged_tk and TITLE_BODY_2.strip() in merged_tk and ks.get("titleKeyCount") == 2, (merged_tk, ks))
+
+# keys.conf format ("<name> <url>") overrides setup-urls.txt when missing
+kp.write_bytes(PROD_BODY)
+cfg.write_text("# disabled\n")
+kconf = DATA / "switchstore/keys.conf"
+FILES["/title_3.keys"] = b"03000000000000000000000000000000 = " + b"ee" * 16 + b"\n"
+kconf.write_text("title.keys http://127.0.0.1:8099/title_3.keys\n")
+c_k, r_k = api("/api/keys/fetch", {"force": True})
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    if not ks.get("fetching") and ks["state"] in ("done", "error"): break
+    time.sleep(0.05)
+check("keys.conf format merges title.keys entry",
+      c_k == 200 and ks["state"] == "done" and ks.get("titleKeyCount") == 3, (c_k, ks))
+kconf.unlink()
+cfg.write_text(
+    "prod_keys=http://127.0.0.1:8099/my_prod.keys\n"
+    "title_keys=http://127.0.0.1:8099/my_title.keys\n"
+    "firmware=http://127.0.0.1:8099/my_fw.zip\n"
+    "firmware_ver=19.0.1\n"
+)
+
+fwdir = DATA / "egl/firmware"
+fwdir.mkdir(parents=True, exist_ok=True)
+(fwdir / "stale.nca").write_bytes(b"OLD")
 c_f, r_f = api("/api/firmware/fetch", {})
 check("firmware/fetch accepted when configured", c_f == 200 and r_f.get("started") is True, (c_f, r_f))
 for _ in range(100):
     fs = api("/api/firmware")[1]
-    if fs["state"] in ("done", "error"): break
+    if not fs.get("fetching") and fs["state"] in ("done", "error"): break
     time.sleep(0.05)
-fwdir = DATA / "egl/firmware"
 check("firmware/fetch extracts flattened .nca files",
       fs["state"] == "done" and fs["installed"] and fs["ncaCount"] == 2 and fs["version"] == "19.0.1"
       and (fwdir / "aaaa.nca").exists() and (fwdir / "bbbb.nca").exists() and not (fwdir / "readme.txt").exists()
-      and not (DATA / "switchstore/downloads/firmware.zip.part").exists(), fs)
+      and not (DATA / "switchstore/downloads/firmware.zip.part").exists()
+      and not (fwdir / "stale.nca").exists() and not (DATA / "egl/firmware.staging").exists(), fs)
 lib_kf = api("/api/library")[1]
 check("library exposes keys and firmware status",
       lib_kf.get("keys", {}).get("prod") and lib_kf.get("firmware", {}).get("ncaCount") == 2, (lib_kf.get("keys"), lib_kf.get("firmware")))

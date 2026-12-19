@@ -48,6 +48,9 @@
 #ifndef EGL_KEYS
 #define EGL_KEYS EGL_ROOT "/keys"
 #endif
+#ifndef EGL_USER_KEYS
+#define EGL_USER_KEYS EGL_ROOT "/user/keys"
+#endif
 #ifndef EGL_FW
 #define EGL_FW EGL_ROOT "/firmware"
 #endif

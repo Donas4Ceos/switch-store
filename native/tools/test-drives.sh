@@ -12,7 +12,7 @@ S="$NATIVE/service"
 D="$B/data"
 gcc -std=gnu11 -g -fsanitize=address,undefined -w -D_GNU_SOURCE -DSVC_PORT=34999 \
     "-DDATA_ROOT=\"$D/switchstore\"" "-DEGL_ROOT=\"$D/egl\"" "-DEGL_ROMS=\"$D/egl/roms\"" "-DEGL_UPD=\"$D/egl/updates\"" \
-    "-DDRIVE_MNT=\"$B/mnt\"" ${TEST_CFLAGS:-} \
+    "-DDRIVE_MNT=\"$B/mnt\"" -DFW_MIN_NCAS=2 -DFW_MIN_BYTES=64 ${TEST_CFLAGS:-} \
     -I"$S" -I"$S/vendor/cjson" -I"$S/vendor/sqlite" -I"$HOST/include" -I"$HOST/include/x86_64-linux-gnu" \
     "$S/switchd.c" "$S/extract.c" "$S/cookies.c" "$S/sharezip.c" "$S/nsz.c" "$S/vendor/cjson/cJSON.c" "$S/vendor/sqlite/sqlite3.c" \
     -o "$B/switchd" -L"$LIB" -Wl,-rpath,"$LIB" -Wl,--allow-shlib-undefined -lcurl -larchive -lssl -lcrypto -lzstd -lz -lpthread -lm -ldl

@@ -6053,7 +6053,7 @@ static int default_drive_set(const char* key) {
 
 /* drive: key of the destination, or empty for the general choice. */
 static int create_job(int wp_id, const char* title, const char* url, const char* host, const char* kind,
-                      const char* expected_filename, const char* drive, int replace, const cJSON* fallbacks,
+                      const char* expected_filename, const char* drive, int replace, cJSON* fallbacks,
                       char* err, size_t errcap) {
     if (!url || !*url) { snprintf(err, errcap, "missing url"); return -1; }
     /* EglantinePS5 reads updates and DLC only from its own folder */
@@ -6116,7 +6116,7 @@ static int create_job(int wp_id, const char* title, const char* url, const char*
         if (!strchr(slot->expected_filename, '.')) slot->expected_filename[0] = 0;
     }
     if (fallbacks && cJSON_IsArray(fallbacks)) {
-        const cJSON* it = NULL;
+        cJSON* it = NULL;
         cJSON_ArrayForEach(it, fallbacks) {
             if (slot->nalts >= MAX_FALLBACKS) break;
             char fcleaned[2400];
@@ -7566,16 +7566,43 @@ static void* diag_loop_thread(void* arg) {
     return NULL;
 }
 
-/* ---- Switch keys & firmware (user-configured URLs) ----
-   NO download URLs are bundled here. Users supply their own URLs in
-   SETUP_URLS_FILE (/data/switchstore/setup-urls.txt) using:
-     prod_keys=https://...
-     title_keys=https://...
-     firmware=https://...
-     firmware_ver=19.0.1
-   On startup, missing keys are fetched only if their URL is configured. */
+/* ---- Switch keys & firmware (ported from OdobGames/switch-store, f492a8f, GPL-3.0-or-later) ----
+   NO download URLs are bundled here. All input variables default to empty strings ("").
+   You can supply URLs in any of four ways (later overrides earlier):
+     1. Fill KEY_SRC_PROD / KEY_SRC_TITLE / FW_SRC_URL / FW_DEFAULT_VER below (or via -D flags).
+     2. Add lines to /data/switchstore/keys.conf:
+          prod.keys <url>
+          title.keys <url>
+          firmware <url>
+          firmware_ver <ver>
+     3. Add lines to /data/switchstore/setup-urls.txt:
+          prod_keys=<url>
+          title_keys=<url>
+          firmware=<url>
+          firmware_ver=<ver>
+     4. Pass parameters directly to keys_fetch_async() / firmware_fetch_async()
+        or in JSON to POST /api/keys/fetch ({prodUrl, titleUrl, force}) and
+        POST /api/firmware/fetch ({url, version}). */
 
+#ifndef KEY_SRC_PROD
+#define KEY_SRC_PROD ""
+#endif
+#ifndef KEY_SRC_TITLE
+#define KEY_SRC_TITLE ""
+#endif
+#ifndef FW_SRC_URL
+#define FW_SRC_URL ""
+#endif
+#ifndef FW_DEFAULT_VER
+#define FW_DEFAULT_VER "19.0.1"
+#endif
 #define FW_VER_FILE DATA_ROOT "/firmware.ver"
+#ifndef FW_MIN_NCAS
+#define FW_MIN_NCAS 50
+#endif
+#ifndef FW_MIN_BYTES
+#define FW_MIN_BYTES (10LL * 1024 * 1024)
+#endif
 
 typedef struct {
     char prod_keys[1024];
@@ -7584,18 +7611,33 @@ typedef struct {
     char firmware_ver[40];
 } setup_urls_t;
 
+typedef struct {
+    int prod_ok;
+    int title_ok;
+    int has_header_key;
+    int max_master_key;
+    unsigned int master_mask;
+    unsigned int titlekek_mask;
+    long long prod_size;
+    long long title_size;
+    char (*rights)[33];
+    int nrights;
+    int rights_cap;
+} keys_inv_t;
+
 static pthread_mutex_t g_keys_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile int g_keys_fetching = 0;
+static int g_keys_last_ok = -1;
 static char g_keys_state[24] = "idle";
 static char g_keys_msg[200] = "";
-static int g_keys_running = 0;
 
 static pthread_mutex_t g_fw_lock = PTHREAD_MUTEX_INITIALIZER;
-static char g_fw_state[24] = "idle";
-static char g_fw_msg[200] = "";
+static volatile int g_fw_fetching = 0;
 static long long g_fw_got = 0;
 static long long g_fw_total = 0;
 static volatile int g_fw_extracted = 0;
-static int g_fw_running = 0;
+static char g_fw_state[24] = "idle";
+static char g_fw_msg[200] = "";
 
 static int file_exists_min(const char* path, long long min_bytes) {
     struct stat st;
@@ -7627,32 +7669,257 @@ static void trim_ws(char* s) {
         s[--n] = 0;
 }
 
-static void setup_urls_load(setup_urls_t* u) {
+static void resolve_keys_fw_urls(const char* prod_in, const char* title_in, const char* fw_in,
+                                 const char* ver_in, setup_urls_t* u) {
     memset(u, 0, sizeof *u);
-    FILE* f = fopen(SETUP_URLS_FILE, "r");
+    /* 1. Compile-time macros (empty by default). */
+    if (url_is_http(KEY_SRC_PROD)) snprintf(u->prod_keys, sizeof u->prod_keys, "%s", KEY_SRC_PROD);
+    if (url_is_http(KEY_SRC_TITLE)) snprintf(u->title_keys, sizeof u->title_keys, "%s", KEY_SRC_TITLE);
+    if (url_is_http(FW_SRC_URL)) snprintf(u->firmware, sizeof u->firmware, "%s", FW_SRC_URL);
+    if (FW_DEFAULT_VER[0]) snprintf(u->firmware_ver, sizeof u->firmware_ver, "%s", FW_DEFAULT_VER);
+
+    /* 2. OdobGames /data/switchstore/keys.conf format ("<name> <url>"). */
+    FILE* cf = fopen(DATA_ROOT "/keys.conf", "r");
+    if (cf) {
+        char line[1200], name[80], val[1024];
+        while (fgets(line, sizeof line, cf)) {
+            trim_ws(line);
+            if (!line[0] || line[0] == '#') continue;
+            if (sscanf(line, "%79s %1023s", name, val) == 2) {
+                if (!strcmp(name, "prod.keys") && url_is_http(val))
+                    snprintf(u->prod_keys, sizeof u->prod_keys, "%s", val);
+                else if (!strcmp(name, "title.keys") && url_is_http(val))
+                    snprintf(u->title_keys, sizeof u->title_keys, "%s", val);
+                else if (!strcmp(name, "firmware") && url_is_http(val))
+                    snprintf(u->firmware, sizeof u->firmware, "%s", val);
+                else if (!strcmp(name, "firmware_ver"))
+                    snprintf(u->firmware_ver, sizeof u->firmware_ver, "%s", val);
+            }
+        }
+        fclose(cf);
+    }
+
+    /* 3. /data/switchstore/setup-urls.txt format ("key=value"). */
+    FILE* sf = fopen(SETUP_URLS_FILE, "r");
+    if (sf) {
+        char line[1200];
+        while (fgets(line, sizeof line, sf)) {
+            trim_ws(line);
+            if (!line[0] || line[0] == '#') continue;
+            char* eq = strchr(line, '=');
+            if (!eq) continue;
+            *eq = 0;
+            char* key = line;
+            char* val = eq + 1;
+            trim_ws(key);
+            trim_ws(val);
+            if (!val[0]) continue;
+            if (!strcmp(key, "prod_keys") && url_is_http(val))
+                snprintf(u->prod_keys, sizeof u->prod_keys, "%s", val);
+            else if (!strcmp(key, "title_keys") && url_is_http(val))
+                snprintf(u->title_keys, sizeof u->title_keys, "%s", val);
+            else if (!strcmp(key, "firmware") && url_is_http(val))
+                snprintf(u->firmware, sizeof u->firmware, "%s", val);
+            else if (!strcmp(key, "firmware_ver"))
+                snprintf(u->firmware_ver, sizeof u->firmware_ver, "%s", val);
+        }
+        fclose(sf);
+    }
+
+    /* 4. Explicit function/API input parameters. */
+    if (prod_in && prod_in[0] && url_is_http(prod_in))
+        snprintf(u->prod_keys, sizeof u->prod_keys, "%s", prod_in);
+    if (title_in && title_in[0] && url_is_http(title_in))
+        snprintf(u->title_keys, sizeof u->title_keys, "%s", title_in);
+    if (fw_in && fw_in[0] && url_is_http(fw_in))
+        snprintf(u->firmware, sizeof u->firmware, "%s", fw_in);
+    if (ver_in && ver_in[0])
+        snprintf(u->firmware_ver, sizeof u->firmware_ver, "%s", ver_in);
+}
+
+static void lowercase_str(char* s) {
+    for (; *s; s++) *s = (char)tolower((unsigned char)*s);
+}
+
+static int parse_hex_bytes(const char* s, int nchars) {
+    if (!s) return 0;
+    for (int i = 0; i < nchars; i++)
+        if (!is_hex(s[i])) return 0;
+    return 1;
+}
+
+static void add_rights_id(keys_inv_t* inv, const char* rid32) {
+    if (!parse_hex_bytes(rid32, 32)) return;
+    char low[33];
+    memcpy(low, rid32, 32);
+    low[32] = 0;
+    lowercase_str(low);
+    for (int i = 0; i < inv->nrights; i++)
+        if (!strcmp(inv->rights[i], low)) return;
+    if (inv->nrights >= inv->rights_cap) {
+        int nc = inv->rights_cap ? inv->rights_cap * 2 : 128;
+        if (nc > 8192) return;
+        char (*nr)[33] = realloc(inv->rights, (size_t)nc * sizeof(*inv->rights));
+        if (!nr) return;
+        inv->rights = nr;
+        inv->rights_cap = nc;
+    }
+    memcpy(inv->rights[inv->nrights++], low, 33);
+}
+
+static void parse_title_keys_file(const char* path, keys_inv_t* inv, int* ok_flag, long long* sz_out) {
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 0) return;
+    if (ok_flag) *ok_flag = 1;
+    if (sz_out) *sz_out = (long long)st.st_size;
+    FILE* f = fopen(path, "r");
     if (!f) return;
-    char line[1200];
+    char line[512];
     while (fgets(line, sizeof line, f)) {
-        trim_ws(line);
-        if (!line[0] || line[0] == '#') continue;
-        char* eq = strchr(line, '=');
+        char* p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == ';' || *p == '\r' || *p == '\n' || !*p) continue;
+        char* eq = strchr(p, '=');
         if (!eq) continue;
-        *eq = 0;
-        char* key = line;
-        char* val = eq + 1;
-        trim_ws(key);
-        trim_ws(val);
-        if (!val[0]) continue;
-        if (!strcmp(key, "prod_keys") && url_is_http(val))
-            snprintf(u->prod_keys, sizeof u->prod_keys, "%s", val);
-        else if (!strcmp(key, "title_keys") && url_is_http(val))
-            snprintf(u->title_keys, sizeof u->title_keys, "%s", val);
-        else if (!strcmp(key, "firmware") && url_is_http(val))
-            snprintf(u->firmware, sizeof u->firmware, "%s", val);
-        else if (!strcmp(key, "firmware_ver"))
-            snprintf(u->firmware_ver, sizeof u->firmware_ver, "%s", val);
+        char* ke = eq;
+        while (ke > p && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
+        if ((int)(ke - p) == 32) {
+            char* v = eq + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            if (parse_hex_bytes(v, 32)) add_rights_id(inv, p);
+        }
     }
     fclose(f);
+}
+
+static void parse_prod_keys_file(const char* path, keys_inv_t* inv) {
+    struct stat st;
+    if (stat(path, &st) != 0 || st.st_size <= 0) return;
+    inv->prod_ok = 1;
+    inv->prod_size = (long long)st.st_size;
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        char* p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == ';' || *p == '\r' || *p == '\n' || !*p) continue;
+        char* eq = strchr(p, '=');
+        if (!eq) continue;
+        char* ke = eq;
+        while (ke > p && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
+        *ke = 0;
+        char* v = eq + 1;
+        while (*v == ' ' || *v == '\t') v++;
+        if (!strcasecmp(p, "header_key")) {
+            if (parse_hex_bytes(v, 64)) inv->has_header_key = 1;
+        } else if (!strncasecmp(p, "master_key_", 11) && strlen(p) == 13 && is_hex(p[11]) && is_hex(p[12])) {
+            if (parse_hex_bytes(v, 32)) {
+                int idx = hexv(p[11]) * 16 + hexv(p[12]);
+                if (idx >= 0 && idx < 32) inv->master_mask |= (1u << idx);
+                if (idx > inv->max_master_key) inv->max_master_key = idx;
+            }
+        } else if (!strncasecmp(p, "titlekek_", 9) && strlen(p) == 11 && is_hex(p[9]) && is_hex(p[10])) {
+            if (parse_hex_bytes(v, 32)) {
+                int idx = hexv(p[9]) * 16 + hexv(p[10]);
+                if (idx >= 0 && idx < 32) inv->titlekek_mask |= (1u << idx);
+            }
+        }
+    }
+    fclose(f);
+}
+
+static void load_keys_inventory(keys_inv_t* inv) {
+    memset(inv, 0, sizeof *inv);
+    inv->max_master_key = -1;
+    parse_prod_keys_file(EGL_KEYS "/prod.keys", inv);
+    if (!inv->prod_ok) parse_prod_keys_file(EGL_USER_KEYS "/prod.keys", inv);
+    parse_title_keys_file(EGL_KEYS "/title.keys", inv, &inv->title_ok, &inv->title_size);
+    parse_title_keys_file(EGL_KEYS "/title.keys_autogenerated", inv, NULL, NULL);
+    parse_title_keys_file(EGL_USER_KEYS "/title.keys", inv, &inv->title_ok, NULL);
+    parse_title_keys_file(EGL_USER_KEYS "/title.keys_autogenerated", inv, NULL, NULL);
+}
+
+static void free_keys_inventory(keys_inv_t* inv) {
+    if (!inv) return;
+    free(inv->rights);
+    inv->rights = NULL;
+    inv->nrights = 0;
+    inv->rights_cap = 0;
+}
+
+static int copy_small_file(const char* src, const char* dst) {
+    FILE* in = fopen(src, "rb");
+    if (!in) return -1;
+    char tmp[600];
+    snprintf(tmp, sizeof tmp, "%s.tmp", dst);
+    FILE* out = fopen(tmp, "wb");
+    if (!out) { fclose(in); return -1; }
+    char* buf = malloc(8192);
+    if (!buf) { fclose(in); fclose(out); unlink(tmp); return -1; }
+    size_t n;
+    int err = 0;
+    while ((n = fread(buf, 1, 8192, in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) { err = 1; break; }
+    }
+    free(buf);
+    fclose(in);
+    if (fclose(out) != 0) err = 1;
+    if (err) { unlink(tmp); return -1; }
+    if (rename(tmp, dst) != 0) { unlink(tmp); return -1; }
+    return 0;
+}
+
+static void merge_title_keys_files(const char* existing_path, const char* fetched_path, const char* out_path) {
+    typedef struct { char line[128]; char rid[33]; } tk_line_t;
+    int cap = 256, cnt = 0;
+    tk_line_t* arr = calloc((size_t)cap, sizeof(tk_line_t));
+    if (!arr) { copy_small_file(fetched_path, out_path); return; }
+    const char* srcs[2] = {existing_path, fetched_path};
+    for (int si = 0; si < 2; si++) {
+        FILE* f = fopen(srcs[si], "r");
+        if (!f) continue;
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            char* p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            char* eq = strchr(p, '=');
+            if (!eq) continue;
+            char* ke = eq;
+            while (ke > p && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
+            if ((int)(ke - p) != 32 || !parse_hex_bytes(p, 32)) continue;
+            char* v = eq + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            if (!parse_hex_bytes(v, 32)) continue;
+            char rid[33], key32[33];
+            memcpy(rid, p, 32); rid[32] = 0; lowercase_str(rid);
+            memcpy(key32, v, 32); key32[32] = 0; lowercase_str(key32);
+            int dup = 0;
+            for (int i = 0; i < cnt; i++) {
+                if (!strcmp(arr[i].rid, rid)) { dup = 1; break; }
+            }
+            if (dup) continue;
+            if (cnt >= cap) {
+                if (cap >= 8192) continue;
+                tk_line_t* na = realloc(arr, (size_t)(cap * 2) * sizeof(tk_line_t));
+                if (!na) break;
+                arr = na;
+                cap *= 2;
+            }
+            memcpy(arr[cnt].rid, rid, 33);
+            snprintf(arr[cnt].line, sizeof arr[cnt].line, "%s = %s", rid, key32);
+            cnt++;
+        }
+        fclose(f);
+    }
+    char tmp[600];
+    snprintf(tmp, sizeof tmp, "%s.tmp", out_path);
+    FILE* out = fopen(tmp, "wb");
+    if (out) {
+        for (int i = 0; i < cnt; i++) fprintf(out, "%s\n", arr[i].line);
+        if (fclose(out) != 0 || rename(tmp, out_path) != 0) unlink(tmp);
+    }
+    free(arr);
 }
 
 static void keys_set_state(const char* st, const char* msg) {
@@ -7664,115 +7931,150 @@ static void keys_set_state(const char* st, const char* msg) {
 
 static void keys_status_json(cJSON* o) {
     setup_urls_t u;
-    setup_urls_load(&u);
-    int prod = file_exists_min(EGL_KEYS "/prod.keys", 32);
-    int title = file_exists_min(EGL_KEYS "/title.keys", 32);
+    resolve_keys_fw_urls(NULL, NULL, NULL, NULL, &u);
+    keys_inv_t inv;
+    load_keys_inventory(&inv);
     int cfg = (u.prod_keys[0] != 0 || u.title_keys[0] != 0);
-    cJSON_AddBoolToObject(o, "prod", prod);
-    cJSON_AddBoolToObject(o, "title", title);
+    cJSON_AddBoolToObject(o, "prod", inv.prod_ok);
+    cJSON_AddBoolToObject(o, "title", inv.title_ok);
+    cJSON_AddBoolToObject(o, "hasHeaderKey", inv.has_header_key);
+    cJSON_AddNumberToObject(o, "maxMasterKey", inv.max_master_key);
+    cJSON_AddNumberToObject(o, "titleKeyCount", inv.nrights);
+    cJSON_AddNumberToObject(o, "prodSize", (double)inv.prod_size);
+    cJSON_AddNumberToObject(o, "titleSize", (double)inv.title_size);
     cJSON_AddBoolToObject(o, "configured", cfg);
     cJSON_AddStringToObject(o, "configPath", SETUP_URLS_FILE);
     pthread_mutex_lock(&g_keys_lock);
+    cJSON_AddBoolToObject(o, "fetching", g_keys_fetching);
     cJSON_AddStringToObject(o, "state", g_keys_state);
     cJSON_AddStringToObject(o, "message", g_keys_msg);
     pthread_mutex_unlock(&g_keys_lock);
+    free_keys_inventory(&inv);
 }
 
-static int fetch_one_key_file(const char* url, const char* dest_name, char* err, size_t errcap) {
-    char* data = NULL;
+static int fetch_keys_file(const char* url, const char* dest) {
+    if (!url || !*url) return -1;
+    char* buf = NULL;
     size_t len = 0;
     long st = 0;
-    if (curl_get_mem(url, &data, &len, &st, 30, 2 * 1024 * 1024) != 0 || st != 200 || !data) {
-        snprintf(err, errcap, "%s download failed (HTTP %ld)", dest_name, st);
-        free(data);
+    if (curl_get_mem(url, &buf, &len, &st, 60, 4 * 1024 * 1024) != 0 || st != 200 || !buf || len < 64) {
+        free(buf);
         return -1;
     }
-    const char* p = data;
-    while (p < data + len && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
-    if (len < 32 || (p < data + len && *p == '<') || !memchr(data, '=', len)) {
-        snprintf(err, errcap, "%s response is not a valid keys file", dest_name);
-        free(data);
-        return -1;
-    }
-    char dest[256], tmp[270];
-    snprintf(dest, sizeof dest, "%s/%s", EGL_KEYS, dest_name);
-    snprintf(tmp, sizeof tmp, "%s.tmp", dest);
-    FILE* f = fopen(tmp, "wb");
-    if (!f) {
-        snprintf(err, errcap, "cannot write %s (%d)", dest, errno);
-        free(data);
-        return -1;
-    }
-    int ok = (fwrite(data, 1, len, f) == len);
-    if (ok) ok = (fflush(f) == 0);
-    if (ok) fsync(fileno(f));
-    if (fclose(f) != 0) ok = 0;
-    free(data);
-    if (!ok || rename(tmp, dest) != 0) {
-        unlink(tmp);
-        snprintf(err, errcap, "could not save %s", dest_name);
-        return -1;
-    }
-    slog("keys: saved %s (%zu bytes)", dest, len);
-    return 0;
+    FILE* f = fopen(dest, "wb");
+    if (!f) { free(buf); return -1; }
+    size_t w = fwrite(buf, 1, len, f);
+    if (fclose(f) != 0) w = 0;
+    free(buf);
+    return w == len ? 0 : -1;
 }
 
 typedef struct {
-    setup_urls_t u;
+    char prod_url[1024];
+    char title_url[1024];
     int force;
-} keys_job_t;
+} keys_fetch_req_t;
 
-static void* keys_fetch_thread(void* arg) {
-    keys_job_t* kj = (keys_job_t*)arg;
+static void* fetch_keys_thread(void* arg) {
+    keys_fetch_req_t* req = (keys_fetch_req_t*)arg;
+    keys_set_state("downloading", "Downloading keys...");
     mkdir_p(EGL_KEYS);
-    int updated = 0, skipped = 0;
-    char err[200] = {0};
+    mkdir_p(EGL_USER_KEYS);
 
-    if (kj->u.prod_keys[0]) {
-        if (!kj->force && file_exists_min(EGL_KEYS "/prod.keys", 32)) {
-            skipped++;
-        } else {
+    int okp = 1, okt = 1; /* 1 = skipped, 0 = updated, -1 = failed */
+    int kept_newer_prod = 0;
+
+    if (req->prod_url[0]) {
+        if (req->force || !file_exists_min(EGL_KEYS "/prod.keys", 32)) {
             keys_set_state("downloading", "Downloading prod.keys...");
-            if (fetch_one_key_file(kj->u.prod_keys, "prod.keys", err, sizeof err) != 0) goto fail;
-            updated++;
+            okp = fetch_keys_file(req->prod_url, EGL_KEYS "/prod.keys.tmp");
+            if (okp == 0) {
+                keys_inv_t cur_inv, new_inv;
+                memset(&cur_inv, 0, sizeof cur_inv); cur_inv.max_master_key = -1;
+                memset(&new_inv, 0, sizeof new_inv); new_inv.max_master_key = -1;
+                parse_prod_keys_file(EGL_KEYS "/prod.keys", &cur_inv);
+                parse_prod_keys_file(EGL_KEYS "/prod.keys.tmp", &new_inv);
+                if (!new_inv.has_header_key) {
+                    okp = -1;
+                    unlink(EGL_KEYS "/prod.keys.tmp");
+                } else if (!cur_inv.prod_ok || !cur_inv.has_header_key ||
+                           new_inv.max_master_key >= cur_inv.max_master_key) {
+                    if (rename(EGL_KEYS "/prod.keys.tmp", EGL_KEYS "/prod.keys") != 0) {
+                        okp = -1;
+                        unlink(EGL_KEYS "/prod.keys.tmp");
+                    }
+                } else {
+                    /* Existing manual prod.keys covers newer master keys: keep it. */
+                    kept_newer_prod = 1;
+                    unlink(EGL_KEYS "/prod.keys.tmp");
+                }
+                free_keys_inventory(&cur_inv);
+                free_keys_inventory(&new_inv);
+            }
         }
     }
-    if (kj->u.title_keys[0]) {
-        if (!kj->force && file_exists_min(EGL_KEYS "/title.keys", 32)) {
-            skipped++;
-        } else {
+
+    if (req->title_url[0]) {
+        if (req->force || !file_exists_min(EGL_KEYS "/title.keys", 32)) {
             keys_set_state("downloading", "Downloading title.keys...");
-            if (fetch_one_key_file(kj->u.title_keys, "title.keys", err, sizeof err) != 0) goto fail;
-            updated++;
+            okt = fetch_keys_file(req->title_url, EGL_KEYS "/title.keys.tmp");
+            if (okt == 0) {
+                merge_title_keys_files(EGL_KEYS "/title.keys", EGL_KEYS "/title.keys.tmp", EGL_KEYS "/title.keys");
+                unlink(EGL_KEYS "/title.keys.tmp");
+            }
         }
     }
-    {
-        char msg[160];
-        if (updated > 0) snprintf(msg, sizeof msg, "Downloaded %d key file(s)", updated);
-        else if (skipped > 0) snprintf(msg, sizeof msg, "Keys already present");
-        else snprintf(msg, sizeof msg, "No key URLs configured");
-        keys_set_state("done", msg);
+
+    /* Sync keys to /data/eglantineps5/user/keys as well. */
+    copy_small_file(EGL_KEYS "/prod.keys", EGL_USER_KEYS "/prod.keys");
+    copy_small_file(EGL_KEYS "/title.keys", EGL_USER_KEYS "/title.keys");
+
+    keys_inv_t final_inv;
+    load_keys_inventory(&final_inv);
+    int any_err = (okp < 0 || okt < 0);
+    char msg[200];
+    if (!any_err && (okp == 0 || okt == 0)) {
+        if (final_inv.max_master_key >= 0) {
+            snprintf(msg, sizeof msg, kept_newer_prod
+                     ? "Kept newer prod.keys (mk00..%02x, %d title keys)"
+                     : "Keys updated (mk00..%02x, %d title keys)",
+                     final_inv.max_master_key, final_inv.nrights);
+        } else {
+            snprintf(msg, sizeof msg, "Keys updated (%d title keys)", final_inv.nrights);
+        }
+    } else if (!any_err) {
+        snprintf(msg, sizeof msg, "Keys already present");
+    } else if (final_inv.prod_ok && final_inv.max_master_key >= 0) {
+        snprintf(msg, sizeof msg, "Using local keys (mk00..%02x, %d title keys)",
+                 final_inv.max_master_key, final_inv.nrights);
+    } else {
+        snprintf(msg, sizeof msg, "Key download failed (%s/%s)",
+                 okp < 0 ? "prod err" : (okp == 0 ? "prod ok" : "prod skip"),
+                 okt < 0 ? "title err" : (okt == 0 ? "title ok" : "title skip"));
     }
-    free(kj);
+    int last_ok = !any_err ? 1 : (final_inv.prod_ok ? 1 : 0);
+    free_keys_inventory(&final_inv);
+    slog("keys: prod.keys %s, title.keys %s (%s)",
+         okp < 0 ? "FAILED" : (okp == 0 ? "ok" : "skip"),
+         okt < 0 ? "FAILED" : (okt == 0 ? "ok" : "skip"), msg);
+
     pthread_mutex_lock(&g_keys_lock);
-    g_keys_running = 0;
+    g_keys_last_ok = last_ok;
+    snprintf(g_keys_state, sizeof g_keys_state, "%s", any_err ? "error" : "done");
+    snprintf(g_keys_msg, sizeof g_keys_msg, "%s", msg);
+    g_keys_fetching = 0;
     pthread_mutex_unlock(&g_keys_lock);
-    return NULL;
-fail:
-    slog("keys: %s", err[0] ? err : "failed");
-    keys_set_state("error", err[0] ? err : "keys download failed");
-    free(kj);
-    pthread_mutex_lock(&g_keys_lock);
-    g_keys_running = 0;
-    pthread_mutex_unlock(&g_keys_lock);
+    free(req);
     return NULL;
 }
 
-static int keys_fetch_start(int force, char* err, size_t errcap) {
+static int keys_fetch_async(const char* prod_url_in, const char* title_url_in, int force,
+                            char* err, size_t errcap) {
     setup_urls_t u;
-    setup_urls_load(&u);
+    resolve_keys_fw_urls(prod_url_in, title_url_in, NULL, NULL, &u);
     if (!u.prod_keys[0] && !u.title_keys[0]) {
-        snprintf(err, errcap, "Set prod_keys= / title_keys= in %s", SETUP_URLS_FILE);
+        if (err && errcap)
+            snprintf(err, errcap, "Set prod_keys= / title_keys= in %s (or keys.conf)", SETUP_URLS_FILE);
         return -1;
     }
     int need_prod = u.prod_keys[0] && (force || !file_exists_min(EGL_KEYS "/prod.keys", 32));
@@ -7782,32 +8084,33 @@ static int keys_fetch_start(int force, char* err, size_t errcap) {
         return 0;
     }
     pthread_mutex_lock(&g_keys_lock);
-    if (g_keys_running) {
+    if (g_keys_fetching) {
         pthread_mutex_unlock(&g_keys_lock);
         return 0;
     }
-    g_keys_running = 1;
+    g_keys_fetching = 1;
     snprintf(g_keys_state, sizeof g_keys_state, "downloading");
     snprintf(g_keys_msg, sizeof g_keys_msg, "Starting keys download...");
     pthread_mutex_unlock(&g_keys_lock);
 
-    keys_job_t* kj = malloc(sizeof *kj);
-    if (!kj) {
+    keys_fetch_req_t* req = calloc(1, sizeof *req);
+    if (!req) {
         pthread_mutex_lock(&g_keys_lock);
-        g_keys_running = 0;
+        g_keys_fetching = 0;
         pthread_mutex_unlock(&g_keys_lock);
-        snprintf(err, errcap, "out of memory");
+        if (err && errcap) snprintf(err, errcap, "out of memory");
         return -1;
     }
-    kj->u = u;
-    kj->force = force;
+    snprintf(req->prod_url, sizeof req->prod_url, "%s", u.prod_keys);
+    snprintf(req->title_url, sizeof req->title_url, "%s", u.title_keys);
+    req->force = force;
     pthread_t th;
-    if (pthread_create(&th, NULL, keys_fetch_thread, kj) != 0) {
-        free(kj);
+    if (pthread_create(&th, NULL, fetch_keys_thread, req) != 0) {
+        free(req);
         pthread_mutex_lock(&g_keys_lock);
-        g_keys_running = 0;
+        g_keys_fetching = 0;
         pthread_mutex_unlock(&g_keys_lock);
-        snprintf(err, errcap, "could not start keys thread");
+        if (err && errcap) snprintf(err, errcap, "could not start keys thread");
         return -1;
     }
     pthread_detach(th);
@@ -7816,29 +8119,33 @@ static int keys_fetch_start(int force, char* err, size_t errcap) {
 
 static void keys_boot_check(void) {
     setup_urls_t u;
-    setup_urls_load(&u);
+    resolve_keys_fw_urls(NULL, NULL, NULL, NULL, &u);
     int missing_prod = !file_exists_min(EGL_KEYS "/prod.keys", 32) && u.prod_keys[0];
     int missing_title = !file_exists_min(EGL_KEYS "/title.keys", 32) && u.title_keys[0];
     if (!missing_prod && !missing_title) return;
     char err[200] = {0};
-    if (keys_fetch_start(0, err, sizeof err) > 0)
-        slog("keys: missing key file(s) - downloading from %s", SETUP_URLS_FILE);
+    if (keys_fetch_async(NULL, NULL, 0, err, sizeof err) > 0)
+        slog("keys: missing key file(s) - downloading from configured source");
 }
 
-static int fw_count_ncas(void) {
+static int count_firmware_ncas(void) {
     DIR* d = opendir(EGL_FW);
     if (!d) return 0;
     int n = 0;
     struct dirent* e;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.') continue;
-        if (ends_ci(e->d_name, ".nca")) n++;
+        if (!ends_ci(e->d_name, ".nca")) continue;
+        char p[600];
+        snprintf(p, sizeof p, "%s/%s", EGL_FW, e->d_name);
+        struct stat st;
+        if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) n++;
     }
     closedir(d);
     return n;
 }
 
-static void fw_read_ver(char* out, size_t cap) {
+static void read_fw_version(char* out, size_t cap) {
     out[0] = 0;
     FILE* f = fopen(FW_VER_FILE, "r");
     if (!f) return;
@@ -7855,16 +8162,17 @@ static void fw_set_state(const char* st, const char* msg) {
 
 static void fw_status_json(cJSON* o) {
     setup_urls_t u;
-    setup_urls_load(&u);
-    int ncas = fw_count_ncas();
+    resolve_keys_fw_urls(NULL, NULL, NULL, NULL, &u);
+    int ncas = count_firmware_ncas();
     char ver[40] = {0};
-    fw_read_ver(ver, sizeof ver);
+    read_fw_version(ver, sizeof ver);
     cJSON_AddBoolToObject(o, "installed", ncas > 0);
     cJSON_AddNumberToObject(o, "ncaCount", ncas);
     cJSON_AddStringToObject(o, "version", ver);
     cJSON_AddBoolToObject(o, "configured", u.firmware[0] != 0);
     cJSON_AddStringToObject(o, "configPath", SETUP_URLS_FILE);
     pthread_mutex_lock(&g_fw_lock);
+    cJSON_AddBoolToObject(o, "fetching", g_fw_fetching);
     cJSON_AddStringToObject(o, "state", g_fw_state);
     cJSON_AddStringToObject(o, "message", g_fw_msg);
     cJSON_AddNumberToObject(o, "got", (double)g_fw_got);
@@ -7874,131 +8182,192 @@ static void fw_status_json(cJSON* o) {
 }
 
 typedef struct {
-    int fd;
-    long long got;
+    FILE* f;
+    long long written;
     int write_err;
 } fw_dl_t;
 
-static size_t fw_write_cb(char* data, size_t size, size_t n, void* ud) {
+static size_t fw_write_cb(void* ptr, size_t size, size_t nmemb, void* ud) {
     fw_dl_t* d = (fw_dl_t*)ud;
-    size_t len = size * n, off = 0;
-    while (off < len) {
-        ssize_t w = write(d->fd, data + off, len - off);
-        if (w <= 0) {
-            if (w < 0 && errno == EINTR) continue;
-            d->write_err = errno ? errno : EIO;
-            return 0;
-        }
-        off += (size_t)w;
-    }
-    d->got += (long long)len;
+    size_t n = size * nmemb;
+    if (!n) return 0;
+    size_t w = fwrite(ptr, 1, n, d->f);
+    if (w != n) d->write_err = errno ? errno : EIO;
+    d->written += (long long)w;
     pthread_mutex_lock(&g_fw_lock);
-    g_fw_got = d->got;
+    g_fw_got = d->written;
     pthread_mutex_unlock(&g_fw_lock);
-    return len;
+    return w;
 }
 
-static int fw_prog_cb(void* ud, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
-    (void)ud; (void)dn; (void)ut; (void)un;
-    if (dt > 0) {
-        pthread_mutex_lock(&g_fw_lock);
-        g_fw_total = (long long)dt;
-        pthread_mutex_unlock(&g_fw_lock);
-    }
+static int fw_xfer_cb(void* p, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow) {
+    (void)p; (void)ultotal; (void)ulnow;
+    pthread_mutex_lock(&g_fw_lock);
+    if (dltotal > 0) g_fw_total = (long long)dltotal;
+    if (dlnow > 0) g_fw_got = (long long)dlnow;
+    pthread_mutex_unlock(&g_fw_lock);
     return 0;
 }
 
-static void* fw_fetch_thread(void* arg) {
-    setup_urls_t* u = (setup_urls_t*)arg;
+static void fw_clean_dir(const char* dir) {
+    DIR* d = opendir(dir);
+    if (d) {
+        struct dirent* e;
+        while ((e = readdir(d))) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            char p[700];
+            snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+            unlink(p);
+        }
+        closedir(d);
+    }
+    rmdir(dir);
+}
+
+typedef struct {
+    char fw_url[1024];
+    char fw_ver[40];
+} fw_fetch_req_t;
+
+static void* fetch_firmware_thread(void* arg) {
+    fw_fetch_req_t* req = (fw_fetch_req_t*)arg;
+    const char* fw_ver = req->fw_ver[0] ? req->fw_ver : FW_DEFAULT_VER;
+    char start_msg[200];
+    snprintf(start_msg, sizeof start_msg, "Downloading firmware %s...", fw_ver);
+    fw_set_state("downloading", start_msg);
+
     mkdir_p(DL_DIR);
     mkdir_p(EGL_FW);
-    char part[300];
-    snprintf(part, sizeof part, "%s/firmware.zip.part", DL_DIR);
-    unlink(part);
+    const char* zip_part = DL_DIR "/firmware.zip.part";
+    const char* stage = EGL_FW ".staging";
+    unlink(zip_part);
+    fw_clean_dir(stage);
 
-    fw_set_state("downloading", "Downloading firmware archive...");
-    int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (fd < 0) {
-        fw_set_state("error", "cannot create temporary firmware file");
-        goto done;
-    }
-    fw_dl_t d = {.fd = fd};
-    CURL* c = curl_new();
-    if (!c) {
-        close(fd);
-        unlink(part);
-        fw_set_state("error", "curl init failed");
-        goto done;
-    }
-    curl_common(c, 600);
-    curl_easy_setopt(c, CURLOPT_URL, u->firmware);
-    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, fw_write_cb);
-    curl_easy_setopt(c, CURLOPT_WRITEDATA, &d);
-    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, fw_prog_cb);
-    CURLcode crc = curl_easy_perform(c);
     long st = 0;
-    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
-    curl_dispose(c);
-    close(fd);
+    CURLcode rc = CURLE_FAILED_INIT;
+    fw_dl_t d = {NULL, 0, 0};
+    FILE* out = fopen(zip_part, "wb");
+    char* vbuf = malloc(256 * 1024);
+    if (out) {
+        if (vbuf) setvbuf(out, vbuf, _IOFBF, 256 * 1024);
+        d.f = out;
+        CURL* c = curl_new();
+        if (c) {
+            curl_common(c, 900);
+            curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
+            curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 10240L);
+            curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 45L);
+            curl_easy_setopt(c, CURLOPT_URL, req->fw_url);
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, fw_write_cb);
+            curl_easy_setopt(c, CURLOPT_WRITEDATA, &d);
+            curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, fw_xfer_cb);
+            slog("firmware: downloading %s", req->fw_url);
+            rc = curl_easy_perform(c);
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
+            curl_dispose(c);
+        }
+        if (fclose(out) != 0 && !d.write_err) d.write_err = errno ? errno : EIO;
+    }
+    free(vbuf);
 
-    if (crc != CURLE_OK || st != 200 || d.write_err) {
-        char msg[160];
-        snprintf(msg, sizeof msg, "firmware download failed (HTTP %ld, rc=%d)", st, (int)crc);
-        unlink(part);
+    struct stat fst;
+    long long zsz = (stat(zip_part, &fst) == 0) ? (long long)fst.st_size : 0;
+    if (rc != CURLE_OK || st != 200 || d.write_err || zsz < FW_MIN_BYTES) {
+        char msg[200];
+        snprintf(msg, sizeof msg, "Firmware download failed (%s HTTP %ld)", curl_easy_strerror(rc), st);
+        slog("firmware: download failed rc=%d (%s) http=%ld err=%d size=%lld",
+             (int)rc, curl_easy_strerror(rc), st, d.write_err, zsz);
+        unlink(zip_part);
         fw_set_state("error", msg);
-        slog("firmware: %s", msg);
         goto done;
     }
-    if (!dl_file_magic_ok(part)) {
-        unlink(part);
-        fw_set_state("error", "downloaded file is not a valid archive");
+    if (!dl_file_magic_ok(zip_part)) {
+        unlink(zip_part);
+        fw_set_state("error", "Downloaded file is not a valid archive");
         slog("firmware: downloaded file rejected by magic check");
         goto done;
     }
-    fw_set_state("extracting", "Extracting firmware NCAs...");
+
     g_fw_extracted = 0;
+    fw_set_state("extracting", "Installing firmware NCAs...");
+    slog("firmware: extracting %.1f MB archive", (double)zsz / (1024.0 * 1024.0));
+
     char err[200] = {0};
-    int count = extract_firmware_archive(part, EGL_FW, &g_fw_extracted, err, sizeof err);
-    unlink(part);
-    if (count <= 0) {
-        fw_set_state("error", err[0] ? err : "no .nca files found in archive");
-        slog("firmware: extract failed (%s)", err[0] ? err : "0 ncas");
+    int nca_cnt = extract_firmware_archive(zip_part, stage, &g_fw_extracted, err, sizeof err);
+    unlink(zip_part);
+
+    if (nca_cnt < FW_MIN_NCAS) {
+        fw_clean_dir(stage);
+        char msg[200];
+        snprintf(msg, sizeof msg, "%s", err[0] ? err : "Firmware archive did not contain enough NCAs");
+        slog("firmware: extract failed (%s, count=%d)", msg, nca_cnt);
+        fw_set_state("error", msg);
         goto done;
     }
-    {
-        mkdir_p(DATA_ROOT);
-        FILE* vf = fopen(FW_VER_FILE, "w");
-        if (vf) {
-            fprintf(vf, "%s\n", u->firmware_ver[0] ? u->firmware_ver : "installed");
-            fclose(vf);
+
+    /* Replace old NCAs with freshly staged NCAs atomically per directory. */
+    DIR* oldd = opendir(EGL_FW);
+    if (oldd) {
+        struct dirent* e;
+        while ((e = readdir(oldd))) {
+            if (e->d_name[0] == '.' || !ends_ci(e->d_name, ".nca")) continue;
+            char p[700];
+            snprintf(p, sizeof p, "%s/%s", EGL_FW, e->d_name);
+            unlink(p);
         }
-        char msg[160];
-        snprintf(msg, sizeof msg, "Extracted %d NCA files", count);
+        closedir(oldd);
+    }
+
+    int moved = 0;
+    DIR* sd = opendir(stage);
+    if (sd) {
+        struct dirent* e;
+        while ((e = readdir(sd))) {
+            if (e->d_name[0] == '.' || !ends_ci(e->d_name, ".nca")) continue;
+            char src[700], dst[700];
+            snprintf(src, sizeof src, "%s/%s", stage, e->d_name);
+            snprintf(dst, sizeof dst, "%s/%s", EGL_FW, e->d_name);
+            if (rename(src, dst) == 0) moved++;
+        }
+        closedir(sd);
+    }
+    fw_clean_dir(stage);
+
+    mkdir_p(DATA_ROOT);
+    FILE* vf = fopen(FW_VER_FILE, "w");
+    if (vf) {
+        fprintf(vf, "%s\n", fw_ver);
+        fclose(vf);
+    }
+    {
+        char msg[200];
+        snprintf(msg, sizeof msg, "Firmware %s installed (%d NCAs)", fw_ver, moved);
+        slog("firmware: installed %d NCAs into %s (version %s)", moved, EGL_FW, fw_ver);
         fw_set_state("done", msg);
-        slog("firmware: %s -> %s", msg, EGL_FW);
     }
 done:
-    free(u);
+    free(req);
     pthread_mutex_lock(&g_fw_lock);
-    g_fw_running = 0;
+    g_fw_fetching = 0;
     pthread_mutex_unlock(&g_fw_lock);
     return NULL;
 }
 
-static int fw_fetch_start(char* err, size_t errcap) {
+static int firmware_fetch_async(const char* fw_url_in, const char* fw_ver_in, char* err, size_t errcap) {
     setup_urls_t u;
-    setup_urls_load(&u);
+    resolve_keys_fw_urls(NULL, NULL, fw_url_in, fw_ver_in, &u);
     if (!u.firmware[0]) {
-        snprintf(err, errcap, "Set firmware= in %s", SETUP_URLS_FILE);
+        if (err && errcap)
+            snprintf(err, errcap, "Set firmware= in %s (or keys.conf)", SETUP_URLS_FILE);
         return -1;
     }
     pthread_mutex_lock(&g_fw_lock);
-    if (g_fw_running) {
+    if (g_fw_fetching) {
         pthread_mutex_unlock(&g_fw_lock);
         return 0;
     }
-    g_fw_running = 1;
+    g_fw_fetching = 1;
     g_fw_got = 0;
     g_fw_total = 0;
     g_fw_extracted = 0;
@@ -8006,22 +8375,23 @@ static int fw_fetch_start(char* err, size_t errcap) {
     snprintf(g_fw_msg, sizeof g_fw_msg, "Starting firmware download...");
     pthread_mutex_unlock(&g_fw_lock);
 
-    setup_urls_t* arg = malloc(sizeof *arg);
-    if (!arg) {
+    fw_fetch_req_t* req = calloc(1, sizeof *req);
+    if (!req) {
         pthread_mutex_lock(&g_fw_lock);
-        g_fw_running = 0;
+        g_fw_fetching = 0;
         pthread_mutex_unlock(&g_fw_lock);
-        snprintf(err, errcap, "out of memory");
+        if (err && errcap) snprintf(err, errcap, "out of memory");
         return -1;
     }
-    *arg = u;
+    snprintf(req->fw_url, sizeof req->fw_url, "%s", u.firmware);
+    snprintf(req->fw_ver, sizeof req->fw_ver, "%s", u.firmware_ver);
     pthread_t th;
-    if (pthread_create(&th, NULL, fw_fetch_thread, arg) != 0) {
-        free(arg);
+    if (pthread_create(&th, NULL, fetch_firmware_thread, req) != 0) {
+        free(req);
         pthread_mutex_lock(&g_fw_lock);
-        g_fw_running = 0;
+        g_fw_fetching = 0;
         pthread_mutex_unlock(&g_fw_lock);
-        snprintf(err, errcap, "could not start firmware thread");
+        if (err && errcap) snprintf(err, errcap, "could not start firmware thread");
         return -1;
     }
     pthread_detach(th);
@@ -8791,16 +9161,22 @@ static void handle_api(int fd, const char* method, const char* path, const char*
     }
     if (!strcmp(path, "/api/keys/fetch") && !strcmp(method, "POST")) {
         int force = 1;
+        char prod_url[1024] = {0}, title_url[1024] = {0};
         if (body && bodylen) {
             cJSON* root = cJSON_ParseWithLength(body, bodylen);
             if (root) {
                 cJSON* fv = cJSON_GetObjectItemCaseSensitive(root, "force");
                 if (cJSON_IsBool(fv)) force = cJSON_IsTrue(fv);
+                const char* pu = js(root, "prodUrl");
+                const char* tu = js(root, "titleUrl");
+                if (pu && *pu) snprintf(prod_url, sizeof prod_url, "%s", pu);
+                if (tu && *tu) snprintf(title_url, sizeof title_url, "%s", tu);
                 cJSON_Delete(root);
             }
         }
         char err[200] = {0};
-        int rc = keys_fetch_start(force, err, sizeof err);
+        int rc = keys_fetch_async(prod_url[0] ? prod_url : NULL, title_url[0] ? title_url : NULL,
+                                  force, err, sizeof err);
         cJSON* o = cJSON_CreateObject();
         cJSON_AddBoolToObject(o, "ok", rc >= 0);
         cJSON_AddBoolToObject(o, "started", rc > 0);
@@ -8818,8 +9194,20 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         return;
     }
     if (!strcmp(path, "/api/firmware/fetch") && !strcmp(method, "POST")) {
+        char fw_url[1024] = {0}, fw_ver[40] = {0};
+        if (body && bodylen) {
+            cJSON* root = cJSON_ParseWithLength(body, bodylen);
+            if (root) {
+                const char* fu = js(root, "url");
+                const char* fver = js(root, "version");
+                if (fu && *fu) snprintf(fw_url, sizeof fw_url, "%s", fu);
+                if (fver && *fver) snprintf(fw_ver, sizeof fw_ver, "%s", fver);
+                cJSON_Delete(root);
+            }
+        }
         char err[200] = {0};
-        int rc = fw_fetch_start(err, sizeof err);
+        int rc = firmware_fetch_async(fw_url[0] ? fw_url : NULL, fw_ver[0] ? fw_ver : NULL,
+                                      err, sizeof err);
         cJSON* o = cJSON_CreateObject();
         cJSON_AddBoolToObject(o, "ok", rc >= 0);
         cJSON_AddBoolToObject(o, "started", rc > 0);
