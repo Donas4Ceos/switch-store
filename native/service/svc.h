@@ -83,3 +83,7 @@ int extract_archive(extract_req_t* req);
 
 /* App self-update zip: extracts only PPSA99422/ paths into stage_dir. */
 int extract_update_zip(const char* zip_path, const char* stage_dir, char* err, size_t errcap);
+
+/* nsz.c: rebuild a compressed .nsz into a plain .nsp (0 on success). */
+int nsz_to_nsp(const char* in_path, const char* out_path, volatile int* cancel, volatile long long* done,
+               char* err, size_t errcap);

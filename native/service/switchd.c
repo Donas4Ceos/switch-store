@@ -39,7 +39,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.18-mods.9" /* NO-PR: differs from the official build so the app replaces a running official service */
+#define SVC_VERSION "2.9.18-mods.10" /* NO-PR: differs from the official build so the app replaces a running official service */
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -2737,6 +2737,50 @@ static void lib_titles(const lib_ref_t* refs, char (*titles)[200], int n) {
     }
 }
 
+/* Resolve catalogue wp_id for each Library entry: first exact (token, name) in
+   LIB_FILES, then exact title_plain match against non-excluded catalogue entries. */
+static void lib_wp_ids(const lib_ref_t* refs, char (*titles)[200], int* wp_ids, int n) {
+    for (int i = 0; i < n; i++) wp_ids[i] = 0;
+    FILE* f = fopen(LIB_FILES, "r");
+    char line[600];
+    while (f && fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char* t1 = strchr(line, '\t');
+        char* t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+        if (!t2) continue;
+        *t2 = 0;
+        int id = atoi(line);
+        if (id <= 0) continue;
+        for (int i = 0; i < n; i++) {
+            if (wp_ids[i] > 0 || strcmp(refs[i].token, t1 + 1) || strcmp(refs[i].name, t2 + 1)) continue;
+            pthread_mutex_lock(&g_cat_lock);
+            game_t* g = find_game_locked(id);
+            int ok = (g && g->check != 2);
+            pthread_mutex_unlock(&g_cat_lock);
+            if (ok) wp_ids[i] = id;
+        }
+    }
+    if (f) fclose(f);
+    for (int i = 0; i < n; i++) {
+        if (wp_ids[i] > 0) continue;
+        char want[256];
+        const char* src = titles[i][0] ? titles[i] : refs[i].name;
+        title_plain(src, want, sizeof want);
+        if (!want[0]) continue;
+        pthread_mutex_lock(&g_cat_lock);
+        for (int k = 0; k < g_ngames; k++) {
+            if (g_games[k].check == 2) continue;
+            char have[256];
+            title_plain(g_games[k].title, have, sizeof have);
+            if (have[0] && !strcmp(have, want)) {
+                wp_ids[i] = g_games[k].wp_id;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_cat_lock);
+    }
+}
+
 /* Delete one replaced file. Call with g_libmap_lock held. */
 static int lib_drop(const lib_ref_t* r) {
     char dir[128], p[700];
@@ -3893,6 +3937,8 @@ static void* verify_thread_fn(void* arg) {
 enum { JS_NONE = 0, JS_BROWSER = 1, JS_DOWNLOADING = 3, JS_EXTRACTING = 4, JS_DONE = 5, JS_FAILED = 6, JS_CANCELLED = 7,
        JS_PAUSED = 8 };
 
+#define MAX_FALLBACKS 3
+
 typedef struct {
     int used;
     int id;
@@ -3904,6 +3950,12 @@ typedef struct {
     char browser_url[1200];
     char direct_url[2048];
     char expected_filename[260];
+    struct {
+        char url[2400];
+        char host[40];
+        char filename[260];
+    } alts[MAX_FALLBACKS];
+    int nalts;
     volatile int state;
     volatile int dialog_opened;
     volatile long long got;
@@ -5552,10 +5604,67 @@ static void migrate_eglantine_layout(void) {
     if (moved > 0) slog("migrate: Eglantine layout fixed for %d file(s)", moved);
 }
 
+static int convert_nsz_to_nsp_dest(job_t* j, const char* in_path, const char* dest_dir, const char* nsz_name,
+                                   char* out_name, size_t out_cap, char* err, size_t errcap) {
+    char nsp_name[260];
+    snprintf(nsp_name, sizeof nsp_name, "%s", nsz_name);
+    size_t nl = strlen(nsp_name);
+    if (nl >= 4 && !strcasecmp(nsp_name + nl - 4, ".nsz")) memcpy(nsp_name + nl - 4, ".nsp", 4);
+    else snprintf(nsp_name, sizeof nsp_name, "%s.nsp", nsz_name);
+    char final[760], part[780];
+    snprintf(final, sizeof final, "%s/%s", dest_dir, nsp_name);
+    snprintf(part, sizeof part, "%s.part", final);
+    pthread_mutex_lock(&g_jobs_lock);
+    j->state = JS_EXTRACTING;
+    snprintf(j->message, sizeof j->message, "Converting %s to .nsp...", nsz_name);
+    j->got = 0;
+    j->total = 0;
+    pthread_mutex_unlock(&g_jobs_lock);
+    if (nsz_to_nsp(in_path, part, &j->cancel, &j->got, err, errcap) != 0) {
+        unlink(part);
+        return -1;
+    }
+    if (rename(part, final) != 0) {
+        unlink(part);
+        snprintf(err, errcap, "could not rename converted .nsp (%d)", errno);
+        return -1;
+    }
+    snprintf(out_name, out_cap, "%s", nsp_name);
+    slog("job %d: converted %s -> %s", j->id, nsz_name, nsp_name);
+    return 0;
+}
+
+static int convert_new_nsz_in_dir(job_t* j, const char* dir, char (*before)[200], int before_n,
+                                  char* err, size_t errcap) {
+    enum { SNAP_MAX = 512 };
+    char (*now)[200] = calloc(SNAP_MAX, 200);
+    if (!now) return 0;
+    int n = lib_scan_names(dir, now, SNAP_MAX);
+    int rc = 0;
+    for (int i = 0; i < n; i++) {
+        if (!ends_ci(now[i], ".nsz")) continue;
+        int existed = 0;
+        for (int k = 0; k < before_n; k++)
+            if (!strcmp(before[k], now[i])) { existed = 1; break; }
+        if (existed) continue;
+        char full_in[760], nsp_name[260];
+        snprintf(full_in, sizeof full_in, "%s/%s", dir, now[i]);
+        rc = convert_nsz_to_nsp_dest(j, full_in, dir, now[i], nsp_name, sizeof nsp_name, err, errcap);
+        unlink(full_in);
+        if (rc != 0) break;
+    }
+    free(now);
+    return rc;
+}
+
+static int dl_is_local_error(const char* err) {
+    return err && (strstr(err, "space") || strstr(err, "cannot write") || strstr(err, "disconnected"));
+}
+
 static void* job_thread_main(void* arg) {
     job_t* j = (job_t*)arg;
     int job_id = j->id;
-    slog("job %d start: wp=%d kind=%s host=%s url=%.120s", job_id, j->wp_id, j->kind, j->host, j->option_url);
+    slog("job %d start: wp=%d kind=%s host=%s alts=%d url=%.120s", job_id, j->wp_id, j->kind, j->host, j->nalts, j->option_url);
     if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
     if (!drive_online(&j->dst)) {
         char msg[120];
@@ -5568,166 +5677,198 @@ static void* job_thread_main(void* arg) {
        plugged in later must not be resumed as this download */
     cleanup_download_files(j->dst.work, job_id, NULL);
 
-    /* share.zip links are checked first: a cached detail JSON from older builds
-       may still carry host="direct" for them (the "#Name.7z" fragment used to
-       look like an archive extension). */
-    int is_sz = !strcmp(j->host, "sharezip") || contains_ci(j->option_url, "share.zip");
-    int direct = !is_sz && (!strcmp(j->host, "direct") || ends_ci(j->option_url, ".rar") || ends_ci(j->option_url, ".zip") ||
-                 ends_ci(j->option_url, ".7z") || ends_ci(j->option_url, ".nsp") || ends_ci(j->option_url, ".xci") ||
-                 ends_ci(j->option_url, ".nsz") || ends_ci(j->option_url, ".nup"));
-    int is_fk = !strcmp(j->host, "filekeeper") || contains_ci(j->option_url, "filekeeper.net");
-    int is_px = !strcmp(j->host, "pixeldrain") || contains_ci(j->option_url, "pixeldrain.com");
-    int is_dla = !strcmp(j->host, "dlarchive") || contains_ci(j->option_url, "dlarchive.my.id");
-
-    if (is_sz) {
-        pthread_mutex_lock(&g_jobs_lock);
-        j->state = JS_BROWSER; /* "Resolving link..." in the UI, no dialog opened */
-        j->browser_url[0] = 0;
-        snprintf(j->message, sizeof j->message, "Resolving the share.zip link automatically...");
-        j->dialog_opened = 0;
-        pthread_mutex_unlock(&g_jobs_lock);
-        char direct_url[2048] = {0};
-        char rerr[300] = {0};
-        char rname[260] = {0};
-        long long rsize = 0;
-        int rr = resolve_sharezip(j->option_url, &j->cancel, direct_url, sizeof direct_url, rname, sizeof rname,
-                                  &rsize, rerr, sizeof rerr);
-        if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
-        if (rr != 0 || !direct_url[0]) {
-            if (dead_link_error(rerr)) catalog_exclude_dead(j->wp_id, rerr);
-            job_fail(j, rerr[0] ? rerr : "could not resolve the share.zip link");
-            return NULL;
-        }
-        slog("job %d: share.zip link resolved: %.140s", job_id, direct_url);
-        pthread_mutex_lock(&g_jobs_lock);
-        snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
-        if (rname[0]) snprintf(j->expected_filename, sizeof j->expected_filename, "%s", rname);
-        j->total = rsize > 0 ? rsize : 0;
-        j->got = 0;
-        job_enter_downloading_locked(j);
-        j->dialog_opened = 0;
-        pthread_mutex_unlock(&g_jobs_lock);
-    } else if (is_fk) {
-        pthread_mutex_lock(&g_jobs_lock);
-        j->state = JS_BROWSER; /* "Resolving link..." in the UI, no dialog opened */
-        j->browser_url[0] = 0;
-        snprintf(j->message, sizeof j->message, "Resolving the FileKeeper link automatically...");
-        pthread_mutex_unlock(&g_jobs_lock);
-        char direct_url[2048] = {0};
-        char rerr[300] = {0};
-        int rr = resolve_filekeeper(j->option_url, &j->cancel, direct_url, sizeof direct_url, rerr, sizeof rerr);
-        if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
-        if (rr != 0 || !direct_url[0]) {
-            if (dead_link_error(rerr)) catalog_exclude_dead(j->wp_id, rerr);
-            job_fail(j, rerr[0] ? rerr : "could not resolve the FileKeeper link");
-            return NULL;
-        }
-        slog("job %d: filekeeper link resolved: %.140s", job_id, direct_url);
-        pthread_mutex_lock(&g_jobs_lock);
-        snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
-        j->total = 0;
-        j->got = 0;
-        job_enter_downloading_locked(j);
-        j->dialog_opened = 0;
-        pthread_mutex_unlock(&g_jobs_lock);
-    } else if (is_px) {
-        pthread_mutex_lock(&g_jobs_lock);
-        j->state = JS_BROWSER;
-        j->browser_url[0] = 0;
-        snprintf(j->message, sizeof j->message, "Resolving the Pixeldrain link automatically...");
-        j->dialog_opened = 0;
-        pthread_mutex_unlock(&g_jobs_lock);
-        char direct_url[2048] = {0};
-        char rerr[300] = {0};
-        int rr = resolve_pixeldrain(j->option_url, &j->cancel, direct_url, sizeof direct_url, rerr, sizeof rerr);
-        if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
-        if (rr != 0 || !direct_url[0]) {
-            if (dead_link_error(rerr)) catalog_exclude_dead(j->wp_id, rerr);
-            job_fail(j, rerr[0] ? rerr : "could not resolve the Pixeldrain link");
-            return NULL;
-        }
-        slog("job %d: pixeldrain link resolved: %.140s", job_id, direct_url);
-        pthread_mutex_lock(&g_jobs_lock);
-        snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
-        j->total = 0;
-        j->got = 0;
-        job_enter_downloading_locked(j);
-        j->dialog_opened = 0;
-        pthread_mutex_unlock(&g_jobs_lock);
-    } else if (is_dla) {
-        pthread_mutex_lock(&g_jobs_lock);
-        j->state = JS_BROWSER;
-        j->browser_url[0] = 0;
-        snprintf(j->message, sizeof j->message, "Resolving the dlarchive link automatically...");
-        j->dialog_opened = 0;
-        pthread_mutex_unlock(&g_jobs_lock);
-        char direct_url[2048] = {0};
-        char rerr[300] = {0};
-        int rr = resolve_dlarchive(j->option_url, &j->cancel, direct_url, sizeof direct_url, rerr, sizeof rerr);
-        if (j->cancel) { job_fail(j, "cancelled"); return NULL; }
-        if (rr != 0 || !direct_url[0]) {
-            if (dead_link_error(rerr)) catalog_exclude_dead(j->wp_id, rerr);
-            job_fail(j, rerr[0] ? rerr : "could not resolve the dlarchive link");
-            return NULL;
-        }
-        slog("job %d: dlarchive link resolved: %.140s", job_id, direct_url);
-        pthread_mutex_lock(&g_jobs_lock);
-        snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
-        j->total = 0;
-        j->got = 0;
-        job_enter_downloading_locked(j);
-        j->dialog_opened = 0;
-        pthread_mutex_unlock(&g_jobs_lock);
-    } else if (direct) {
-        pthread_mutex_lock(&g_jobs_lock);
-        snprintf(j->direct_url, sizeof j->direct_url, "%s", j->option_url);
-        j->total = 0;
-        j->got = 0;
-        job_enter_downloading_locked(j);
-        pthread_mutex_unlock(&g_jobs_lock);
-    } else {
-        job_fail(j, "this link cannot be downloaded automatically on the console");
-        return NULL;
-    }
-
     char saved[260] = {0}, err[300] = {0};
-    int rc = download_to_file(j, j->direct_url, j->expected_filename, j->total, saved, sizeof saved, err, sizeof err);
-    if (rc != 0 && !j->cancel && is_fk) {
-        /* The signed gateway token may have expired or the edge refused it:
-           resolve the FileKeeper share page once more and retry. */
-        char fresh[2048] = {0};
-        char rerr[300] = {0};
-        if (resolve_filekeeper(j->option_url, &j->cancel, fresh, sizeof fresh, rerr, sizeof rerr) == 0 && fresh[0]) {
+    int dl_ok = 0;
+    for (int cand = 0; cand <= j->nalts; cand++) {
+        if (j->cancel) { snprintf(err, sizeof err, "cancelled"); break; }
+        if (!drive_online(&j->dst)) { snprintf(err, sizeof err, "%s was disconnected", j->dst.label); break; }
+        if (cand > 0) {
+            cleanup_download_files(j->dst.work, job_id, NULL);
             pthread_mutex_lock(&g_jobs_lock);
-            snprintf(j->direct_url, sizeof j->direct_url, "%s", fresh);
+            snprintf(j->option_url, sizeof j->option_url, "%s", j->alts[cand - 1].url);
+            snprintf(j->host, sizeof j->host, "%s", j->alts[cand - 1].host);
+            snprintf(j->expected_filename, sizeof j->expected_filename, "%s", j->alts[cand - 1].filename);
+            j->direct_url[0] = 0;
+            j->got = 0;
+            j->total = 0;
+            j->state = JS_BROWSER;
+            j->dialog_opened = 0;
+            snprintf(j->message, sizeof j->message, "Link failed, trying mirror %d/%d...", cand, j->nalts);
             pthread_mutex_unlock(&g_jobs_lock);
-            slog("job %d: re-resolved filekeeper link, retrying (was: %s)", job_id, err);
-            err[0] = 0;
-            rc = download_to_file(j, j->direct_url, j->expected_filename, j->total, saved, sizeof saved, err, sizeof err);
+            slog("job %d: trying fallback %d/%d host=%s url=%.120s", job_id, cand, j->nalts, j->host, j->option_url);
         }
-    }
-    if (rc != 0 && !j->cancel && is_sz) {
-        /* The signed share.zip download URL expires after ~5 minutes: ask for a
-           fresh one (new Cap challenge) and resume where the .part left off. */
-        for (int retry = 0; retry < 4 && rc != 0 && !j->cancel; retry++) {
-            char fresh[2048] = {0}, frerr[300] = {0}, fname[260] = {0};
-            long long fsize = 0;
-            if (resolve_sharezip(j->option_url, &j->cancel, fresh, sizeof fresh, fname, sizeof fname, &fsize, frerr,
-                                 sizeof frerr) != 0 || !fresh[0]) {
-                slog("job %d: share.zip re-resolve failed: %s", job_id, frerr[0] ? frerr : "?");
-                break;
+        err[0] = 0;
+        saved[0] = 0;
+        /* share.zip links are checked first: a cached detail JSON from older builds
+           may still carry host="direct" for them (the "#Name.7z" fragment used to
+           look like an archive extension). */
+        int is_sz = !strcmp(j->host, "sharezip") || contains_ci(j->option_url, "share.zip");
+        int direct = !is_sz && (!strcmp(j->host, "direct") || ends_ci(j->option_url, ".rar") || ends_ci(j->option_url, ".zip") ||
+                     ends_ci(j->option_url, ".7z") || ends_ci(j->option_url, ".nsp") || ends_ci(j->option_url, ".xci") ||
+                     ends_ci(j->option_url, ".nsz") || ends_ci(j->option_url, ".nup"));
+        int is_fk = !strcmp(j->host, "filekeeper") || contains_ci(j->option_url, "filekeeper.net");
+        int is_px = !strcmp(j->host, "pixeldrain") || contains_ci(j->option_url, "pixeldrain.com");
+        int is_dla = !strcmp(j->host, "dlarchive") || contains_ci(j->option_url, "dlarchive.my.id");
+
+        int resolved = 0;
+        if (is_sz) {
+            pthread_mutex_lock(&g_jobs_lock);
+            j->state = JS_BROWSER; /* "Resolving link..." in the UI, no dialog opened */
+            j->browser_url[0] = 0;
+            snprintf(j->message, sizeof j->message, "Resolving the share.zip link automatically...");
+            j->dialog_opened = 0;
+            pthread_mutex_unlock(&g_jobs_lock);
+            char direct_url[2048] = {0};
+            char rerr[300] = {0};
+            char rname[260] = {0};
+            long long rsize = 0;
+            int rr = resolve_sharezip(j->option_url, &j->cancel, direct_url, sizeof direct_url, rname, sizeof rname,
+                                      &rsize, rerr, sizeof rerr);
+            if (j->cancel) { snprintf(err, sizeof err, "cancelled"); break; }
+            if (rr != 0 || !direct_url[0]) {
+                snprintf(err, sizeof err, "%s", rerr[0] ? rerr : "could not resolve the share.zip link");
+                if (cand == j->nalts && dead_link_error(err)) catalog_exclude_dead(j->wp_id, err);
+                continue;
             }
+            slog("job %d: share.zip link resolved: %.140s", job_id, direct_url);
             pthread_mutex_lock(&g_jobs_lock);
-            snprintf(j->direct_url, sizeof j->direct_url, "%s", fresh);
-            if (fname[0]) snprintf(j->expected_filename, sizeof j->expected_filename, "%s", fname);
-            if (j->total <= 0 && fsize > 0) j->total = fsize;
+            snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
+            if (rname[0]) snprintf(j->expected_filename, sizeof j->expected_filename, "%s", rname);
+            j->total = rsize > 0 ? rsize : 0;
+            j->got = 0;
+            job_enter_downloading_locked(j);
+            j->dialog_opened = 0;
             pthread_mutex_unlock(&g_jobs_lock);
-            slog("job %d: re-resolved share.zip link, retrying (was: %s)", job_id, err);
-            err[0] = 0;
-            rc = download_to_file(j, j->direct_url, j->expected_filename, j->total, saved, sizeof saved, err, sizeof err);
+            resolved = 1;
+        } else if (is_fk) {
+            pthread_mutex_lock(&g_jobs_lock);
+            j->state = JS_BROWSER; /* "Resolving link..." in the UI, no dialog opened */
+            j->browser_url[0] = 0;
+            snprintf(j->message, sizeof j->message, "Resolving the FileKeeper link automatically...");
+            pthread_mutex_unlock(&g_jobs_lock);
+            char direct_url[2048] = {0};
+            char rerr[300] = {0};
+            int rr = resolve_filekeeper(j->option_url, &j->cancel, direct_url, sizeof direct_url, rerr, sizeof rerr);
+            if (j->cancel) { snprintf(err, sizeof err, "cancelled"); break; }
+            if (rr != 0 || !direct_url[0]) {
+                snprintf(err, sizeof err, "%s", rerr[0] ? rerr : "could not resolve the FileKeeper link");
+                if (cand == j->nalts && dead_link_error(err)) catalog_exclude_dead(j->wp_id, err);
+                continue;
+            }
+            slog("job %d: filekeeper link resolved: %.140s", job_id, direct_url);
+            pthread_mutex_lock(&g_jobs_lock);
+            snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
+            j->total = 0;
+            j->got = 0;
+            job_enter_downloading_locked(j);
+            j->dialog_opened = 0;
+            pthread_mutex_unlock(&g_jobs_lock);
+            resolved = 1;
+        } else if (is_px) {
+            pthread_mutex_lock(&g_jobs_lock);
+            j->state = JS_BROWSER;
+            j->browser_url[0] = 0;
+            snprintf(j->message, sizeof j->message, "Resolving the Pixeldrain link automatically...");
+            j->dialog_opened = 0;
+            pthread_mutex_unlock(&g_jobs_lock);
+            char direct_url[2048] = {0};
+            char rerr[300] = {0};
+            int rr = resolve_pixeldrain(j->option_url, &j->cancel, direct_url, sizeof direct_url, rerr, sizeof rerr);
+            if (j->cancel) { snprintf(err, sizeof err, "cancelled"); break; }
+            if (rr != 0 || !direct_url[0]) {
+                snprintf(err, sizeof err, "%s", rerr[0] ? rerr : "could not resolve the Pixeldrain link");
+                if (cand == j->nalts && dead_link_error(err)) catalog_exclude_dead(j->wp_id, err);
+                continue;
+            }
+            slog("job %d: pixeldrain link resolved: %.140s", job_id, direct_url);
+            pthread_mutex_lock(&g_jobs_lock);
+            snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
+            j->total = 0;
+            j->got = 0;
+            job_enter_downloading_locked(j);
+            j->dialog_opened = 0;
+            pthread_mutex_unlock(&g_jobs_lock);
+            resolved = 1;
+        } else if (is_dla) {
+            pthread_mutex_lock(&g_jobs_lock);
+            j->state = JS_BROWSER;
+            j->browser_url[0] = 0;
+            snprintf(j->message, sizeof j->message, "Resolving the dlarchive link automatically...");
+            j->dialog_opened = 0;
+            pthread_mutex_unlock(&g_jobs_lock);
+            char direct_url[2048] = {0};
+            char rerr[300] = {0};
+            int rr = resolve_dlarchive(j->option_url, &j->cancel, direct_url, sizeof direct_url, rerr, sizeof rerr);
+            if (j->cancel) { snprintf(err, sizeof err, "cancelled"); break; }
+            if (rr != 0 || !direct_url[0]) {
+                snprintf(err, sizeof err, "%s", rerr[0] ? rerr : "could not resolve the dlarchive link");
+                if (cand == j->nalts && dead_link_error(err)) catalog_exclude_dead(j->wp_id, err);
+                continue;
+            }
+            slog("job %d: dlarchive link resolved: %.140s", job_id, direct_url);
+            pthread_mutex_lock(&g_jobs_lock);
+            snprintf(j->direct_url, sizeof j->direct_url, "%s", direct_url);
+            j->total = 0;
+            j->got = 0;
+            job_enter_downloading_locked(j);
+            j->dialog_opened = 0;
+            pthread_mutex_unlock(&g_jobs_lock);
+            resolved = 1;
+        } else if (direct) {
+            pthread_mutex_lock(&g_jobs_lock);
+            snprintf(j->direct_url, sizeof j->direct_url, "%s", j->option_url);
+            j->total = 0;
+            j->got = 0;
+            job_enter_downloading_locked(j);
+            pthread_mutex_unlock(&g_jobs_lock);
+            resolved = 1;
+        } else {
+            snprintf(err, sizeof err, "this link cannot be downloaded automatically on the console");
+            continue;
         }
+
+        if (!resolved) continue;
+        int rc = download_to_file(j, j->direct_url, j->expected_filename, j->total, saved, sizeof saved, err, sizeof err);
+        if (rc != 0 && !j->cancel && is_fk) {
+            /* The signed gateway token may have expired or the edge refused it:
+               resolve the FileKeeper share page once more and retry. */
+            char fresh[2048] = {0};
+            char rerr[300] = {0};
+            if (resolve_filekeeper(j->option_url, &j->cancel, fresh, sizeof fresh, rerr, sizeof rerr) == 0 && fresh[0]) {
+                pthread_mutex_lock(&g_jobs_lock);
+                snprintf(j->direct_url, sizeof j->direct_url, "%s", fresh);
+                pthread_mutex_unlock(&g_jobs_lock);
+                slog("job %d: re-resolved filekeeper link, retrying (was: %s)", job_id, err);
+                err[0] = 0;
+                rc = download_to_file(j, j->direct_url, j->expected_filename, j->total, saved, sizeof saved, err, sizeof err);
+            }
+        }
+        if (rc != 0 && !j->cancel && is_sz) {
+            /* The signed share.zip download URL expires after ~5 minutes: ask for a
+               fresh one (new Cap challenge) and resume where the .part left off. */
+            for (int retry = 0; retry < 4 && rc != 0 && !j->cancel; retry++) {
+                char fresh[2048] = {0}, frerr[300] = {0}, fname[260] = {0};
+                long long fsize = 0;
+                if (resolve_sharezip(j->option_url, &j->cancel, fresh, sizeof fresh, fname, sizeof fname, &fsize, frerr,
+                                     sizeof frerr) != 0 || !fresh[0]) {
+                    slog("job %d: share.zip re-resolve failed: %s", job_id, frerr[0] ? frerr : "?");
+                    break;
+                }
+                pthread_mutex_lock(&g_jobs_lock);
+                snprintf(j->direct_url, sizeof j->direct_url, "%s", fresh);
+                if (fname[0]) snprintf(j->expected_filename, sizeof j->expected_filename, "%s", fname);
+                if (j->total <= 0 && fsize > 0) j->total = fsize;
+                pthread_mutex_unlock(&g_jobs_lock);
+                slog("job %d: re-resolved share.zip link, retrying (was: %s)", job_id, err);
+                err[0] = 0;
+                rc = download_to_file(j, j->direct_url, j->expected_filename, j->total, saved, sizeof saved, err, sizeof err);
+            }
+        }
+        if (rc == 0) { dl_ok = 1; break; }
+        if (j->cancel || !drive_online(&j->dst) || dl_is_local_error(err)) break;
+        slog("job %d: candidate %d failed (%s)", job_id, cand, err[0] ? err : "download failed");
     }
-    if (rc != 0) {
+    if (!dl_ok) {
         cleanup_download_files(j->dst.work, job_id, NULL);
         if (j->cancel) job_fail(j, "cancelled");
         else job_fail(j, err[0] ? err : "download failed");
@@ -5775,20 +5916,39 @@ static void* job_thread_main(void* arg) {
     if (is_rom_file(saved)) {
         int is_upd = rom_goes_to_updates(saved, j->kind);
         const char* target = is_upd ? EGL_UPD : games_dir;
-        char dest[760];
-        snprintf(dest, sizeof dest, "%s/%s", target, saved);
-        if (move_file(archive_path, dest) != 0) {
-            free(before_roms);
-            free(before_upds);
-            free(old);
+        char final_name[260];
+        if (ends_ci(saved, ".nsz")) {
+            char cerr[300] = {0};
+            int crc = convert_nsz_to_nsp_dest(j, archive_path, target, saved, final_name, sizeof final_name, cerr, sizeof cerr);
             cleanup_download_files(j->dst.work, job_id, saved);
-            job_fail(j, "could not move the game into its Eglantine folder");
-            return NULL;
+            if (crc != 0) {
+                free(before_roms);
+                free(before_upds);
+                free(old);
+                if (j->cancel) job_fail(j, "cancelled");
+                else job_fail(j, cerr[0] ? cerr : "nsz conversion failed");
+                return NULL;
+            }
+            pthread_mutex_lock(&g_jobs_lock);
+            snprintf(j->saved_name, sizeof j->saved_name, "%s", final_name);
+            pthread_mutex_unlock(&g_jobs_lock);
+        } else {
+            snprintf(final_name, sizeof final_name, "%s", saved);
+            char dest[760];
+            snprintf(dest, sizeof dest, "%s/%s", target, saved);
+            if (move_file(archive_path, dest) != 0) {
+                free(before_roms);
+                free(before_upds);
+                free(old);
+                cleanup_download_files(j->dst.work, job_id, saved);
+                job_fail(j, "could not move the game into its Eglantine folder");
+                return NULL;
+            }
+            cleanup_download_files(j->dst.work, job_id, saved);
+            slog("job %d: moved %s -> %s", job_id, saved, dest);
         }
-        cleanup_download_files(j->dst.work, job_id, saved);
-        slog("job %d: moved %s -> %s", job_id, saved, dest);
         pthread_mutex_lock(&g_libmap_lock);
-        lib_map_add(j->wp_id, lib_dir_token(target), saved);
+        lib_map_add(j->wp_id, lib_dir_token(target), final_name);
         pthread_mutex_unlock(&g_libmap_lock);
         in_games = !is_upd;
         in_updates = is_upd;
@@ -5802,7 +5962,7 @@ static void* job_thread_main(void* arg) {
         ex.cancel = &j->cancel;
         ex.done_bytes = &j->got;
         ex.total_bytes = &j->total;
-        rc = extract_archive(&ex);
+        int rc = extract_archive(&ex);
         /* Never keep the archive (or a partial file) after an unpack attempt:
            only the unpacked .nsp files belong in Eglantine's folders. */
         cleanup_download_files(j->dst.work, job_id, saved);
@@ -5822,6 +5982,16 @@ static void* job_thread_main(void* arg) {
         slog("job %d: unpacked %s -> %s + %s", job_id, saved, games_dir, EGL_UPD);
         in_games = ex.wrote_games > 0;
         in_updates = ex.wrote_updates > 0;
+        char cerr[300] = {0};
+        if (convert_new_nsz_in_dir(j, games_dir, before_roms, before_roms_n, cerr, sizeof cerr) != 0 ||
+            convert_new_nsz_in_dir(j, EGL_UPD, before_upds, before_upds_n, cerr, sizeof cerr) != 0) {
+            free(before_roms);
+            free(before_upds);
+            free(old);
+            if (j->cancel) job_fail(j, "cancelled");
+            else job_fail(j, cerr[0] ? cerr : "nsz conversion failed");
+            return NULL;
+        }
         pthread_mutex_lock(&g_libmap_lock);
         if (before_roms) lib_record_new_files(j->wp_id, games_dir, before_roms, before_roms_n);
         if (before_upds) lib_record_new_files(j->wp_id, EGL_UPD, before_upds, before_upds_n);
@@ -5883,7 +6053,8 @@ static int default_drive_set(const char* key) {
 
 /* drive: key of the destination, or empty for the general choice. */
 static int create_job(int wp_id, const char* title, const char* url, const char* host, const char* kind,
-                      const char* expected_filename, const char* drive, int replace, char* err, size_t errcap) {
+                      const char* expected_filename, const char* drive, int replace, const cJSON* fallbacks,
+                      char* err, size_t errcap) {
     if (!url || !*url) { snprintf(err, errcap, "missing url"); return -1; }
     /* EglantinePS5 reads updates and DLC only from its own folder */
     int is_upd = kind && (!strcmp(kind, "update") || !strcmp(kind, "dlc"));
@@ -5943,6 +6114,27 @@ static int create_job(int wp_id, const char* title, const char* url, const char*
         safe_filename(expected_filename, slot->expected_filename, sizeof slot->expected_filename);
         /* remove non-extension junk: only keep if it has an archive extension */
         if (!strchr(slot->expected_filename, '.')) slot->expected_filename[0] = 0;
+    }
+    if (fallbacks && cJSON_IsArray(fallbacks)) {
+        const cJSON* it = NULL;
+        cJSON_ArrayForEach(it, fallbacks) {
+            if (slot->nalts >= MAX_FALLBACKS) break;
+            char fcleaned[2400];
+            clean_url(js(it, "url"), fcleaned, sizeof fcleaned);
+            if (!fcleaned[0] || !url_is_http(fcleaned) || !strcmp(fcleaned, url)) continue;
+            int dup = 0;
+            for (int k = 0; k < slot->nalts; k++)
+                if (!strcmp(slot->alts[k].url, fcleaned)) { dup = 1; break; }
+            if (dup) continue;
+            snprintf(slot->alts[slot->nalts].url, sizeof slot->alts[0].url, "%s", fcleaned);
+            snprintf(slot->alts[slot->nalts].host, sizeof slot->alts[0].host, "%s", js(it, "host"));
+            const char* ffn = js(it, "filename");
+            if (ffn && *ffn) {
+                safe_filename(ffn, slot->alts[slot->nalts].filename, sizeof slot->alts[0].filename);
+                if (!strchr(slot->alts[slot->nalts].filename, '.')) slot->alts[slot->nalts].filename[0] = 0;
+            }
+            slot->nalts++;
+        }
     }
     slot->started_ms = now_ms();
     slot->state = JS_NONE;
@@ -7867,7 +8059,8 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         const char* fname = js(root, "filename");
         char err[200] = {0};
         int id = create_job(wp_id, title, url, host, kind, fname, js(root, "drive"),
-                            cJSON_IsTrue(cJSON_GetObjectItem(root, "replace")), err, sizeof err);
+                            cJSON_IsTrue(cJSON_GetObjectItem(root, "replace")),
+                            cJSON_GetObjectItemCaseSensitive(root, "fallbacks"), err, sizeof err);
         cJSON_Delete(root);
         if (id < 0) { respond_err(fd, 409, err); return; }
         cJSON* o = cJSON_CreateObject();
@@ -7882,7 +8075,7 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         const char* url = js(root, "url");
         const char* fname = js(root, "filename");
         char err[200] = {0};
-        int id = create_job(900000, "Test capture", url, "test", "game", fname, "", 0, err, sizeof err);
+        int id = create_job(900000, "Test capture", url, "test", "game", fname, "", 0, NULL, err, sizeof err);
         cJSON_Delete(root);
         if (id < 0) { respond_err(fd, 409, err); return; }
         cJSON* o = cJSON_CreateObject();
@@ -8101,10 +8294,17 @@ static void handle_api(int fd, const char* method, const char* path, const char*
             }
             closedir(d);
         }
-        if (named) lib_titles(refs, titles, named);
-        cJSON* row = arr->child;
-        for (int i = 0; i < named; i++, row = row->next)
-            if (titles[i][0]) cJSON_AddStringToObject(row, "title", titles[i]);
+        if (named) {
+            int* wp_ids = calloc((size_t)named, sizeof(int));
+            lib_titles(refs, titles, named);
+            if (wp_ids) lib_wp_ids(refs, titles, wp_ids, named);
+            cJSON* row = arr->child;
+            for (int i = 0; i < named; i++, row = row->next) {
+                if (titles[i][0]) cJSON_AddStringToObject(row, "title", titles[i]);
+                if (wp_ids && wp_ids[i] > 0) cJSON_AddNumberToObject(row, "wpId", wp_ids[i]);
+            }
+            free(wp_ids);
+        }
         free(refs);
         free(titles);
         cJSON_AddItemToObject(o, "files", arr);

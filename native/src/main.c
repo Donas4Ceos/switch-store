@@ -36,7 +36,7 @@
 #include "audio.h"
 #include "brand_am.h"
 
-#define APP_VERSION "2.9.18-mods.9" /* NO-PR: must match SVC_VERSION */
+#define APP_VERSION "2.9.18-mods.10" /* NO-PR: must match SVC_VERSION */
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
@@ -175,6 +175,7 @@ typedef struct {
     char drive[32];
     unsigned long long id; /* title id the service found inside the file or in its name */
     char title[200];       /* real name when the file name does not say it */
+    int wp_id;             /* catalogue id for opening the game's store page */
 } egl_entry_t;
 
 typedef struct { char key[12]; char label[32]; char path[96]; double free_b, total_b; } drive_item_t;
@@ -190,7 +191,7 @@ typedef struct job {
     int kind;
     /* params */
     int a, b, c;
-    char s1[8192], s2[256], s3[300];
+    char s1[16384], s2[256], s3[300];
     unsigned long long title_id;
     int gen, append, offset;
 
@@ -1086,6 +1087,7 @@ static int thread_main(void* arg) {
                     snprintf(dst->drive, sizeof dst->drive, "%s", jstr(jget(it, "drive"), ""));
                     dst->id = strtoull(jstr(jget(it, "titleId"), "0"), NULL, 16);
                     snprintf(dst->title, sizeof dst->title, "%s", jstr(jget(it, "title"), ""));
+                    dst->wp_id = jint(jget(it, "wpId"), 0);
                 }
                 json_free(root);
                 j->ok = 1;
@@ -1579,9 +1581,36 @@ static void send_start_download(void) {
         json_escape_str(o->kind, e_kind, sizeof e_kind);
         json_escape_str(o->filename, e_fn, sizeof e_fn);
         bn = snprintf(j->s1, sizeof j->s1,
-                      "{\"wpId\":%d,\"title\":\"%s\",\"url\":\"%s\",\"host\":\"%s\",\"kind\":\"%s\",\"filename\":\"%s\",\"drive\":\"%s\",\"replace\":%s}",
+                      "{\"wpId\":%d,\"title\":\"%s\",\"url\":\"%s\",\"host\":\"%s\",\"kind\":\"%s\",\"filename\":\"%s\",\"drive\":\"%s\",\"replace\":%s",
                       wp, e_title, e_url, e_host, e_kind, e_fn, app.dl_drive,
                       app.dl_replace ? "true" : "false");
+        if (bn > 0 && (size_t)bn + 2 < sizeof j->s1) {
+            int nfb = 0;
+            size_t pos = (size_t)bn;
+            for (int i = 0; i < d->nopts && nfb < 3; i++) {
+                if (i == app.opt_sel) continue;
+                option_t* alt = &d->opts[i];
+                if (strcmp(alt->kind, o->kind) != 0 || !strcmp(alt->url, o->url)) continue;
+                char a_url[5600], a_host[240], a_fn[1400], entry[7400];
+                json_escape_str(alt->url, a_url, sizeof a_url);
+                json_escape_str(alt->host, a_host, sizeof a_host);
+                json_escape_str(alt->filename, a_fn, sizeof a_fn);
+                int en = snprintf(entry, sizeof entry, "%s{\"url\":\"%s\",\"host\":\"%s\",\"filename\":\"%s\"}",
+                                  nfb == 0 ? ",\"fallbacks\":[" : ",", a_url, a_host, a_fn);
+                if (en < 0 || pos + (size_t)en + 4 >= sizeof j->s1) break;
+                memcpy(j->s1 + pos, entry, (size_t)en);
+                pos += (size_t)en;
+                nfb++;
+            }
+            if (nfb > 0 && pos + 2 < sizeof j->s1) {
+                j->s1[pos++] = ']';
+            }
+            j->s1[pos++] = '}';
+            j->s1[pos] = 0;
+            bn = (int)pos;
+        } else {
+            bn = -1;
+        }
         j->kind = J_START_DL;
         logmsg("download start requested: wp=%d opt=%d host=%s kind=%s drive=%s (%s)", wp, app.opt_sel, o->host,
                o->kind, app.dl_drive[0] ? app.dl_drive : "default", o->label);
@@ -3993,10 +4022,17 @@ static void draw_library(void) {
         return;
     }
 
-    hint_t hints[9];
+    hint_t hints[10];
     int nh = 0;
     hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Delete file"};
     if (n > 0) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Select"};
+    if (n > 0 && app.online) {
+        int hsel = app.lib_sel[sec];
+        if (hsel < 0) hsel = 0;
+        if (hsel >= n) hsel = n - 1;
+        egl_entry_t* he = sec ? &g_egl_upd[hsel] : &g_egl_roms[hsel];
+        hints[nh++] = (hint_t){BTN_L3, BTN_NONE, he->wp_id > 0 ? "Store page" : "Find in store"};
+    }
     hints[nh++] = (hint_t){BTN_L1, BTN_R1, "Section"};
     hints[nh++] = (hint_t){BTN_TRIANGLE, BTN_NONE, "Download drive"};
     if (n > LIB_VIS_ROWS) hints[nh++] = (hint_t){BTN_L2, BTN_R2, "Page"};
@@ -4649,6 +4685,31 @@ static void handle_drives_input(void) {
            app.d.opts[app.opt_sel].kind, key);
 }
 
+static void open_detail_by_id(int wp_id, const char* fallback_title) {
+    app.screen = SCR_DETAIL;
+    memset(&app.d, 0, sizeof app.d);
+    app.d.id = wp_id;
+    snprintf(app.d.title, sizeof app.d.title, "%s", (fallback_title && *fallback_title) ? fallback_title : "Loading…");
+    app.detail_id = wp_id;
+    app.opt_sel = 0;
+    app.autotest_mode = 0;
+    app.start_dl_queued = 0;
+    app.job_poll_fails = 0;
+    app.job_id = 0;
+    app.job_state[0] = 0;
+    app.job_err[0] = 0;
+    app.job_msg[0] = 0;
+    app.job_saved[0] = 0;
+    app.dialog_active = 0;
+    app.dialog_running = 0;
+    app.dialog_close_requested = 0;
+    app.dialog_close_attempts = 0;
+    app.job_dialog_attempted = 0;
+    app.dialog_cancel_sent = 0;
+    app.dialog_failed = 0;
+    request_detail(wp_id);
+}
+
 static void handle_library_input(void) {
     /* delete confirmation overlay owns the controller while it is open */
     if (app.lib_confirm == 2) return; /* waiting for the service reply */
@@ -4677,6 +4738,30 @@ static void handle_library_input(void) {
     if (sel < 0) sel = 0;
     if (sel > n - 1) sel = n - 1;
     app.lib_sel[sec] = sel;
+    if (g_hits[PB_L3] && app.online) {
+        egl_entry_t* e = sec ? &g_egl_upd[sel] : &g_egl_roms[sel];
+        if (e->wp_id > 0) {
+            open_detail_by_id(e->wp_id, e->title[0] ? e->title : e->name);
+            return;
+        }
+        char q[64];
+        snprintf(q, sizeof q, "%s", e->title[0] ? e->title : e->name);
+        char* br = strchr(q, '[');
+        if (br && br > q) *br = 0;
+        char* dot = strrchr(q, '.');
+        if (dot && (!strcasecmp(dot, ".nsp") || !strcasecmp(dot, ".xci") || !strcasecmp(dot, ".nsz") || !strcasecmp(dot, ".nup")))
+            *dot = 0;
+        size_t ql = strlen(q);
+        while (ql > 0 && (q[ql - 1] == ' ' || q[ql - 1] == '_' || q[ql - 1] == '-')) q[--ql] = 0;
+        if (q[0]) {
+            snprintf(app.search, sizeof app.search, "%s", q);
+            app.cat_sel = 0;
+            app.reload_keep_id = 0;
+            app.screen = SCR_CATALOG;
+            trigger_catalog_reload();
+            return;
+        }
+    }
     if (g_hits[PB_A]) {
         egl_entry_t* e = sec ? &g_egl_upd[sel] : &g_egl_roms[sel];
         snprintf(app.lib_del_dir, sizeof app.lib_del_dir, "%s", e->dir[0] ? e->dir : sec ? "updates" : "roms");

@@ -63,7 +63,7 @@ SVC="$ROOT/service"
 SVCOBJ="$BUILD/svcapp"
 mkdir -p "$SVCOBJ"
 SVC_CFLAGS="-std=c11 -O2 -Wall -Wextra -Wno-unused-function -Wno-unused-variable -Wno-format-truncation -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DSWITCHD_INPROC -I$SVC -I$SVC/vendor/cjson -I$SVC/vendor/sqlite -I$HB/include"
-for f in switchd extract cookies rwlock_shim dns_bound sharezip; do
+for f in switchd extract cookies rwlock_shim dns_bound sharezip nsz; do
     "$SDK/bin/prospero-clang" $SVC_CFLAGS -c "$SVC/$f.c" -o "$SVCOBJ/$f.o"
 done
 "$SDK/bin/prospero-clang" -std=c11 -O2 -w -I"$SVC/vendor/cjson" -c "$SVC/vendor/cjson/cJSON.c" -o "$SVCOBJ/cJSON.o"
@@ -100,7 +100,7 @@ fi
     --version-script "$P5/app-symbols.map" -e _start -o "$BUILD/llvm-pie.elf" \
     "$BUILD/obj/app_crt.o" "$BUILD/obj/app_cpp_runtime.o" \
     "$BUILD/obj/main.o" "$BUILD/obj/ui.o" "$BUILD/obj/net.o" "$BUILD/obj/json.o" "$BUILD/obj/compat.o" "$BUILD/obj/compat_svc.o" "$BUILD/obj/app_heap.o" "$BUILD/obj/browser_dialog.o" "$BUILD/obj/audio.o" \
-    "$SVCOBJ/switchd.o" "$SVCOBJ/extract.o" "$SVCOBJ/cookies.o" "$SVCOBJ/rwlock_shim.o" "$SVCOBJ/dns_bound.o" "$SVCOBJ/sharezip.o" "$SVCOBJ/cJSON.o" "$SVCOBJ/sqlite3.o" \
+    "$SVCOBJ/switchd.o" "$SVCOBJ/extract.o" "$SVCOBJ/cookies.o" "$SVCOBJ/rwlock_shim.o" "$SVCOBJ/dns_bound.o" "$SVCOBJ/sharezip.o" "$SVCOBJ/nsz.o" "$SVCOBJ/cJSON.o" "$SVCOBJ/sqlite3.o" \
     --start-group \
         "$HB/lib/libSDL2_ttf.a" "$HB/lib/libSDL2_image.a" "$HB/lib/libSDL2.a" \
         "$HB/lib/libfreetype.a" "$HB/lib/libpng16.a" "$HB/lib/libjpeg.a" \

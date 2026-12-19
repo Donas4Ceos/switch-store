@@ -366,6 +366,84 @@ lib = {(x["dir"], x["name"]): x["drive"] for x in api("/api/library")[1]["files"
 check("library lists every drive", lib.get(("usb0", "one.nsp")) == "USB drive 1" and ("ext1", "two.nsp") in lib and ("roms", "two.nsp") in lib, lib)
 check("library says where internal games and updates are", lib.get(("roms", "two.nsp")) == "Console storage" and lib.get(("updates", "patch.nsp")) == "Console storage", lib)
 check("library hides other files", not any("private" in n for _, n in lib))
+
+# OdobGames ports: NSZ -> NSP conversion, RAR5 Store fast-path, mirror fallbacks, Library wpId
+def make_nsz(plain, key, ctr):
+    nca_hdr = b"NCA3" + bytes(0x4000 - 4)
+    sec_entry = struct.pack("<QQQ", 0x4000, len(plain), 3) + bytes(8) + key + ctr
+    # raw (uncompressed) single-segment zstd frame
+    zhdr = b"\x28\xb5\x2f\xfd\xa0" + struct.pack("<I", len(plain))
+    bhdr = (1 | (0 << 1) | (len(plain) << 3)).to_bytes(3, "little")
+    ncz = nca_hdr + b"NCZSECTN" + struct.pack("<Q", 1) + sec_entry + zhdr + bhdr + plain
+    return container([("0000000000000000.ncz", ncz)])
+
+def make_expected_nsp(plain, key, ctr):
+    nca_hdr = b"NCA3" + bytes(0x4000 - 4)
+    iv = ctr[:8] + (0x4000 >> 4).to_bytes(8, "big")
+    enc = aes("ctr", key, plain, iv)
+    return container([("0000000000000000.nca", nca_hdr + enc)])
+
+def rar5_vint(x):
+    out = bytearray()
+    while True:
+        b = x & 0x7F
+        x >>= 7
+        if x:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+def make_rar5_store(entries):
+    import zlib
+    buf = bytearray(b"Rar!\x1a\x07\x01\x00")
+    for name, data in entries:
+        nb = name.encode("utf-8")
+        body = (rar5_vint(2) + rar5_vint(2) + rar5_vint(len(data))
+                + rar5_vint(0) + rar5_vint(len(data)) + rar5_vint(0x20)
+                + rar5_vint(0) + rar5_vint(0) + rar5_vint(len(nb)) + nb)
+        hsz = rar5_vint(len(body))
+        crc = zlib.crc32(hsz + body) & 0xFFFFFFFF
+        buf += struct.pack("<I", crc) + hsz + body + data
+    ebody = rar5_vint(5) + rar5_vint(0)
+    ehsz = rar5_vint(len(ebody))
+    buf += struct.pack("<I", zlib.crc32(ehsz + ebody) & 0xFFFFFFFF) + ehsz + ebody
+    return bytes(buf)
+
+NSZ_KEY, NSZ_CTR = bytes(range(16)), bytes(range(16, 32))
+NSZ_PLAIN = b"HELLO-NSZ-DATA!!" * 64
+NSZ_DATA = make_nsz(NSZ_PLAIN, NSZ_KEY, NSZ_CTR)
+NSP_EXP = make_expected_nsp(NSZ_PLAIN, NSZ_KEY, NSZ_CTR)
+FILES["/direct.nsz"] = NSZ_DATA
+j = job(61, "direct.nsz", drive="usb0", filename="DirectGame [0100D00000000000][v0].nsz")
+out_nsp = USB / "games" / j["savedName"]
+check("direct .nsz converts to .nsp with CTR re-encryption",
+      j["state"] == "done" and out_nsp.suffix == ".nsp" and out_nsp.exists() and not out_nsp.with_suffix(".nsz").exists() and out_nsp.read_bytes() == NSP_EXP, j)
+z = io.BytesIO()
+with zipfile.ZipFile(z, "w") as f:
+    f.writestr("Pack/Archived [0100D00000001000][v0].nsz", NSZ_DATA)
+FILES["/arcnsz.zip"] = z.getvalue()
+j = job(62, "arcnsz.zip", drive="usb0")
+arc_nsp = USB / "games/Archived [0100D00000001000][v0].nsp"
+check("archived .nsz converts to .nsp and removes .nsz",
+      j["state"] == "done" and arc_nsp.exists() and not arc_nsp.with_suffix(".nsz").exists() and arc_nsp.read_bytes() == NSP_EXP, j)
+
+RB_NAME = "FastBase [0100FAFA00000000][v0].nsp"
+RU_NAME = "FastUpd [0100FAFA00000800][v65536].nsp"
+RB_DATA, RU_DATA = rom("rbase", 1), rom("rupd", 1)
+FILES["/fast.rar"] = make_rar5_store([("Pack/Base/" + RB_NAME, RB_DATA), ("Pack/Update/" + RU_NAME, RU_DATA)])
+j = job(63, "fast.rar", drive="usb0")
+svc_log = (DATA / "switchstore/service.log").read_text(errors="replace")
+check("RAR5 Store fast-path routes base and update",
+      j["state"] == "done" and (USB / "games" / RB_NAME).read_bytes() == RB_DATA
+      and (UPD / RU_NAME).read_bytes() == RU_DATA and "fast RAR5 Store path" in svc_log, j)
+
+FILES["/fb.nsp"] = rom("fb", 1)
+j = job(64, "missing.nsp", drive="usb0", filename="Fallback [0100FB0000000000][v0].nsp",
+        fallbacks=[{"url": "http://127.0.0.1:8099/fb.nsp", "host": "direct", "filename": "FallbackOk [0100FB0000000000][v0].nsp"}])
+check("download falls back to mirror when primary fails",
+      j["state"] == "done" and j["savedName"] == "fb.nsp" and (USB / "games/fb.nsp").read_bytes() == FILES["/fb.nsp"], j)
+
 check("other files cannot be deleted", api("/api/library/delete", {"dir": "usb0", "name": "private.zip"})[0] == 400)
 check("path tricks refused", api("/api/library/delete", {"dir": "usb0", "name": "../private.rar"})[0] == 400)
 check("alias of roms refused", api("/api/library/delete", {"dir": "data", "name": "two.nsp"})[0] == 400)
@@ -388,6 +466,7 @@ check("games on the unplugged drive stay known", api("/api/status")[1]["installe
 
 svc.terminate(); svc.wait()
 (GAMES / OLDDLC).write_bytes(b"x")
+(DATA / "switchstore/catalog.tsv").write_text("SS6\t1\n1\t0\t0\t2026-12-01\tNSP\tone\tOne Game\t\t1\n")
 mount(USB)
 for p, c in mine.items():
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -396,6 +475,8 @@ svc = start()
 check("user files untouched after a restart", all(p.exists() and p.read_bytes() == c for p, c in mine.items()))
 check("misplaced DLC is moved to updates at start", (UPD / OLDDLC).exists() and not (GAMES / OLDDLC).exists())
 check("default survives a restart", api("/api/drives")[1]["default"] == "usb0")
+check("library returns wpId for catalogued game",
+      any(x["name"] == "one.nsp" and x.get("wpId") == 1 for x in api("/api/library")[1]["files"]))
 svc.terminate(); svc.wait()
 asan = (B / "asan.log").read_text()
 check("no memory errors", "ERROR: AddressSanitizer" not in asan and "runtime error" not in asan, asan[:1500])

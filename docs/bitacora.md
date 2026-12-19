@@ -44,10 +44,12 @@ actualizado: 2026-12-18
   Library muestra el nombre real junto al del archivo.
 - `2.9.18-mods.9`, copiada a `/data/homebrew/PPSA99422` y arrancada en la consola (reemplazó al servicio `mods.8` sin errores; catálogo cargado con 12192 juegos): lee el nombre y el número dentro del `.nsp`, `.nsz` o `.xci` con el `prod.keys` de la consola, sin
   depender de EglantinePS5. Probado en el PC con archivos de ejemplo cifrados; falta comprobar un juego real en Library desde la consola.
+- `2.9.18-mods.10` (rama `odob-ports` desde `mods`): portados de `OdobGames/switch-store` (GPL-3.0, `f492a8f`) el conversor automático `.nsz` → `.nsp` (`native/service/nsz.c`, sin `prod.keys`), el escritor asíncrono de 16 MB y la ruta rápida RAR5 Store (`extract.c`, manteniendo el enrutado de `updates/`), hasta 3 mirrors de respaldo automáticos por descarga (`switchd.c` + `main.c`) y abrir la ficha o buscar en la tienda desde Library con `L3` (`wpId` en `/api/library`). No se portaron `/api/keys/fetch` ni `/api/firmware/fetch` (claves/firmware propietarios de Nintendo). Sin subir ni desplegar a la consola.
 
 ## Pendiente
 
 - [x] Completar el SDK en `.deps/` y compilar la v2.9.18 sin cambios
 - [x] Abrir `2.9.18-mods` en la consola y revisar los registros
 - [ ] Comprobar un juego real en Library con `2.9.18-mods.9` (copiada y arrancada en la consola)
+- [ ] Probar `2.9.18-mods.10` (rama `odob-ports`) en la consola cuando se decida desplegarla
 - [ ] Ver `roadmap.md`
