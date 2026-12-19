@@ -7579,6 +7579,8 @@ static void* diag_loop_thread(void* arg) {
      3. Pass parameters directly to keys_fetch_async() / firmware_fetch_async()
         or in JSON to POST /api/keys/fetch ({prodUrl, titleUrl, zipUrl, force}) and
         POST /api/firmware/fetch ({url, version}).
+   If any keys URL returns JSON containing "links": [{"label": "DOWNLOAD", "href": "..."}],
+   fetch_keys_file() resolves and downloads that href automatically.
    If any keys URL downloads a .zip/archive, prod.keys and title.keys are extracted
    recursively from it before applying anti-downgrade / merge and EGL_USER_KEYS sync. */
 
@@ -7933,12 +7935,83 @@ static int keys_file_is_archive(const char* path) {
     return 0;
 }
 
+static int json_extract_links_href(const char* buf, size_t len, char* out, size_t cap) {
+    if (!buf || !len || !out || cap < 16) return 0;
+    out[0] = 0;
+    size_t i = 0;
+    while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) i++;
+    if (i >= len || buf[i] != '{') return 0;
+
+    cJSON* root = cJSON_ParseWithLength(buf, len);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return 0;
+    }
+
+    cJSON* links = cJSON_GetObjectItemCaseSensitive(root, "links");
+    if (!links || !cJSON_IsArray(links)) {
+        links = NULL;
+        for (cJSON* ch = root->child; ch; ch = ch->next) {
+            if (!cJSON_IsObject(ch)) continue;
+            cJSON* sub = cJSON_GetObjectItemCaseSensitive(ch, "links");
+            if (sub && cJSON_IsArray(sub)) {
+                links = sub;
+                break;
+            }
+        }
+    }
+
+    int found = 0;
+    if (links && cJSON_IsArray(links)) {
+        char fallback[1024] = {0};
+        cJSON* it = NULL;
+        cJSON_ArrayForEach(it, links) {
+            if (!cJSON_IsObject(it)) continue;
+            const char* href = js(it, "href");
+            const char* label = js(it, "label");
+            if (!href || !*href) continue;
+            char cleaned[1024];
+            clean_url(href, cleaned, sizeof cleaned);
+            if (!cleaned[0] || !url_is_http(cleaned)) continue;
+            if (label && !strcasecmp(label, "DOWNLOAD")) {
+                snprintf(out, cap, "%s", cleaned);
+                found = 1;
+                break;
+            }
+            if (!fallback[0]) snprintf(fallback, sizeof fallback, "%s", cleaned);
+        }
+        if (!found && fallback[0]) {
+            snprintf(out, cap, "%s", fallback);
+            found = 1;
+        }
+    }
+
+    cJSON_Delete(root);
+    return found;
+}
+
 static int fetch_keys_file(const char* url, const char* dest) {
     if (!url || !*url) return -1;
     char* buf = NULL;
     size_t len = 0;
     long st = 0;
-    if (curl_get_mem(url, &buf, &len, &st, 60, 16 * 1024 * 1024) != 0 || st != 200 || !buf || len < 64) {
+    if (curl_get_mem(url, &buf, &len, &st, 60, 16 * 1024 * 1024) != 0 || st != 200 || !buf || len == 0) {
+        free(buf);
+        return -1;
+    }
+    char next_url[1024];
+    if (json_extract_links_href(buf, len, next_url, sizeof next_url)) {
+        slog("keys: resolved download href from JSON response");
+        free(buf);
+        buf = NULL;
+        len = 0;
+        st = 0;
+        if (curl_get_mem(next_url, &buf, &len, &st, 60, 16 * 1024 * 1024) != 0 || st != 200 || !buf) {
+            free(buf);
+            return -1;
+        }
+    }
+    if (len < 64) {
         free(buf);
         return -1;
     }

@@ -643,6 +643,59 @@ for _ in range(100):
 check("startup keys.zip extracts missing title.keys and keeps existing prod.keys",
       kp.read_bytes() == CUSTOM_PROD and kt.exists() and TITLE_4.strip() in kt.read_bytes(), ks)
 
+# JSON manifest resolution ("links": [{"label": "DOWNLOAD", "href": "..."}])
+FILES["/api_keys_manifest"] = json.dumps({
+    "links": [
+        {"label": "MIRROR", "href": "http://127.0.0.1:8099/missing.zip"},
+        {"label": "DOWNLOAD", "href": "http://127.0.0.1:8099/keys_bundle.zip"},
+    ]
+}).encode()
+FILES["/api_keys_nested"] = json.dumps({
+    "data": {
+        "links": [
+            {"label": "DOWNLOAD", "href": "http://127.0.0.1:8099/keys_bundle.zip"},
+        ]
+    }
+}).encode()
+FILES["/api_keys_empty"] = json.dumps({
+    "links": [
+        {"label": "DOWNLOAD", "href": ""},
+    ]
+}).encode()
+
+kconf.write_text("")
+kt.unlink()
+c_k, r_k = api("/api/keys/fetch", {"force": True, "zipUrl": "http://127.0.0.1:8099/api_keys_manifest"})
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    if not ks.get("fetching") and ks["state"] in ("done", "error"): break
+    time.sleep(0.05)
+leftovers = [p.name for p in kdir.iterdir() if p.name.endswith((".tmp", ".part"))]
+check("JSON manifest resolves DOWNLOAD href and extracts zip",
+      c_k == 200 and ks["state"] == "done" and kp.read_bytes() == PROD_13
+      and kt.exists() and TITLE_4.strip() in kt.read_bytes()
+      and ukp.read_bytes() == PROD_13 and ukt.read_bytes() == kt.read_bytes()
+      and not leftovers, (c_k, ks, leftovers))
+
+kt.unlink()
+c_k, r_k = api("/api/keys/fetch", {"force": True, "zipUrl": "http://127.0.0.1:8099/api_keys_nested"})
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    if not ks.get("fetching") and ks["state"] in ("done", "error"): break
+    time.sleep(0.05)
+check("nested JSON manifest resolves DOWNLOAD href",
+      c_k == 200 and ks["state"] == "done" and kt.exists() and TITLE_4.strip() in kt.read_bytes(), (c_k, ks))
+
+prev_prod = kp.read_bytes()
+prev_title = kt.read_bytes()
+c_k, r_k = api("/api/keys/fetch", {"force": True, "zipUrl": "http://127.0.0.1:8099/api_keys_empty"})
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    if not ks.get("fetching") and ks["state"] in ("done", "error"): break
+    time.sleep(0.05)
+check("empty JSON href fails cleanly without touching existing keys",
+      c_k == 200 and ks["state"] == "error" and kp.read_bytes() == prev_prod and kt.read_bytes() == prev_title, (c_k, ks))
+
 svc.terminate(); svc.wait()
 asan = (B / "asan.log").read_text()
 check("no memory errors", "ERROR: AddressSanitizer" not in asan and "runtime error" not in asan, asan[:1500])
