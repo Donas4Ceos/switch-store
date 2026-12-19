@@ -477,6 +477,70 @@ check("misplaced DLC is moved to updates at start", (UPD / OLDDLC).exists() and 
 check("default survives a restart", api("/api/drives")[1]["default"] == "usb0")
 check("library returns wpId for catalogued game",
       any(x["name"] == "one.nsp" and x.get("wpId") == 1 for x in api("/api/library")[1]["files"]))
+
+# Config-driven Keys & Firmware (zero hardcoded URLs)
+cfg = DATA / "switchstore/setup-urls.txt"
+active_cfg = [l for l in cfg.read_text().splitlines() if l.strip() and not l.strip().startswith("#")] if cfg.exists() else ["missing"]
+check("setup-urls.txt template created with no active URLs",
+      cfg.exists() and not active_cfg, cfg.read_text() if cfg.exists() else "missing")
+c_k, r_k = api("/api/keys/fetch", {})
+c_f, r_f = api("/api/firmware/fetch", {})
+check("keys/fetch refuses when unconfigured", c_k == 409 and "setup-urls.txt" in r_k.get("error", ""), (c_k, r_k))
+check("firmware/fetch refuses when unconfigured", c_f == 409 and "setup-urls.txt" in r_f.get("error", ""), (c_f, r_f))
+
+PROD_BODY = b"header_key = " + b"aa" * 32 + b"\n"
+TITLE_BODY = b"01000000000000000000000000000000 = " + b"bb" * 16 + b"\n"
+FILES["/my_prod.keys"] = PROD_BODY
+FILES["/my_title.keys"] = TITLE_BODY
+fz = io.BytesIO()
+with zipfile.ZipFile(fz, "w") as zf:
+    zf.writestr("aaaa.nca", b"NCA1" + b"\x01" * 100)
+    zf.writestr("bbbb.nca/00", b"NCA2" + b"\x02" * 100)
+    zf.writestr("readme.txt", b"ignored")
+FILES["/my_fw.zip"] = fz.getvalue()
+cfg.write_text(
+    "prod_keys=http://127.0.0.1:8099/my_prod.keys\n"
+    "title_keys=http://127.0.0.1:8099/my_title.keys\n"
+    "firmware=http://127.0.0.1:8099/my_fw.zip\n"
+    "firmware_ver=19.0.1\n"
+)
+c_k, r_k = api("/api/keys/fetch", {})
+check("keys/fetch accepted when configured", c_k == 200 and r_k.get("started") is True, (c_k, r_k))
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    if ks["state"] in ("done", "error"): break
+    time.sleep(0.05)
+kp, kt = DATA / "egl/keys/prod.keys", DATA / "egl/keys/title.keys"
+check("keys/fetch saves prod.keys and title.keys",
+      ks["state"] == "done" and ks["prod"] and ks["title"] and kp.read_bytes() == PROD_BODY and kt.read_bytes() == TITLE_BODY, ks)
+c_f, r_f = api("/api/firmware/fetch", {})
+check("firmware/fetch accepted when configured", c_f == 200 and r_f.get("started") is True, (c_f, r_f))
+for _ in range(100):
+    fs = api("/api/firmware")[1]
+    if fs["state"] in ("done", "error"): break
+    time.sleep(0.05)
+fwdir = DATA / "egl/firmware"
+check("firmware/fetch extracts flattened .nca files",
+      fs["state"] == "done" and fs["installed"] and fs["ncaCount"] == 2 and fs["version"] == "19.0.1"
+      and (fwdir / "aaaa.nca").exists() and (fwdir / "bbbb.nca").exists() and not (fwdir / "readme.txt").exists()
+      and not (DATA / "switchstore/downloads/firmware.zip.part").exists(), fs)
+lib_kf = api("/api/library")[1]
+check("library exposes keys and firmware status",
+      lib_kf.get("keys", {}).get("prod") and lib_kf.get("firmware", {}).get("ncaCount") == 2, (lib_kf.get("keys"), lib_kf.get("firmware")))
+
+# Startup auto-download: keeps existing prod.keys, fetches only missing title.keys
+svc.terminate(); svc.wait()
+CUSTOM_PROD = b"header_key = " + b"cc" * 32 + b"\n"
+kp.write_bytes(CUSTOM_PROD)
+kt.unlink()
+svc = start()
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    if kt.exists() and ks["state"] in ("done", "error"): break
+    time.sleep(0.05)
+check("startup fetches missing title.keys and keeps existing prod.keys",
+      kp.read_bytes() == CUSTOM_PROD and kt.exists() and kt.read_bytes() == TITLE_BODY, ks)
+
 svc.terminate(); svc.wait()
 asan = (B / "asan.log").read_text()
 check("no memory errors", "ERROR: AddressSanitizer" not in asan and "runtime error" not in asan, asan[:1500])

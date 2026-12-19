@@ -39,7 +39,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.18-mods.10" /* NO-PR: differs from the official build so the app replaces a running official service */
+#define SVC_VERSION "2.9.18-mods.11" /* NO-PR: differs from the official build so the app replaces a running official service */
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -7566,6 +7566,468 @@ static void* diag_loop_thread(void* arg) {
     return NULL;
 }
 
+/* ---- Switch keys & firmware (user-configured URLs) ----
+   NO download URLs are bundled here. Users supply their own URLs in
+   SETUP_URLS_FILE (/data/switchstore/setup-urls.txt) using:
+     prod_keys=https://...
+     title_keys=https://...
+     firmware=https://...
+     firmware_ver=19.0.1
+   On startup, missing keys are fetched only if their URL is configured. */
+
+#define FW_VER_FILE DATA_ROOT "/firmware.ver"
+
+typedef struct {
+    char prod_keys[1024];
+    char title_keys[1024];
+    char firmware[1024];
+    char firmware_ver[40];
+} setup_urls_t;
+
+static pthread_mutex_t g_keys_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_keys_state[24] = "idle";
+static char g_keys_msg[200] = "";
+static int g_keys_running = 0;
+
+static pthread_mutex_t g_fw_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_fw_state[24] = "idle";
+static char g_fw_msg[200] = "";
+static long long g_fw_got = 0;
+static long long g_fw_total = 0;
+static volatile int g_fw_extracted = 0;
+static int g_fw_running = 0;
+
+static int file_exists_min(const char* path, long long min_bytes) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && (long long)st.st_size >= min_bytes;
+}
+
+static void setup_urls_ensure_template(void) {
+    struct stat st;
+    if (stat(SETUP_URLS_FILE, &st) == 0) return;
+    mkdir_p(DATA_ROOT);
+    FILE* f = fopen(SETUP_URLS_FILE, "w");
+    if (!f) return;
+    fputs("# Optional user-supplied URLs for Keys & Firmware downloads.\n"
+          "# Remove the leading '#' and enter your own http:// or https:// URLs.\n"
+          "# Leave entries commented out or empty to disable.\n"
+          "# prod_keys=\n"
+          "# title_keys=\n"
+          "# firmware=\n"
+          "# firmware_ver=\n", f);
+    fclose(f);
+}
+
+static void trim_ws(char* s) {
+    char* p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n'))
+        s[--n] = 0;
+}
+
+static void setup_urls_load(setup_urls_t* u) {
+    memset(u, 0, sizeof *u);
+    FILE* f = fopen(SETUP_URLS_FILE, "r");
+    if (!f) return;
+    char line[1200];
+    while (fgets(line, sizeof line, f)) {
+        trim_ws(line);
+        if (!line[0] || line[0] == '#') continue;
+        char* eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char* key = line;
+        char* val = eq + 1;
+        trim_ws(key);
+        trim_ws(val);
+        if (!val[0]) continue;
+        if (!strcmp(key, "prod_keys") && url_is_http(val))
+            snprintf(u->prod_keys, sizeof u->prod_keys, "%s", val);
+        else if (!strcmp(key, "title_keys") && url_is_http(val))
+            snprintf(u->title_keys, sizeof u->title_keys, "%s", val);
+        else if (!strcmp(key, "firmware") && url_is_http(val))
+            snprintf(u->firmware, sizeof u->firmware, "%s", val);
+        else if (!strcmp(key, "firmware_ver"))
+            snprintf(u->firmware_ver, sizeof u->firmware_ver, "%s", val);
+    }
+    fclose(f);
+}
+
+static void keys_set_state(const char* st, const char* msg) {
+    pthread_mutex_lock(&g_keys_lock);
+    snprintf(g_keys_state, sizeof g_keys_state, "%s", st ? st : "idle");
+    snprintf(g_keys_msg, sizeof g_keys_msg, "%s", msg ? msg : "");
+    pthread_mutex_unlock(&g_keys_lock);
+}
+
+static void keys_status_json(cJSON* o) {
+    setup_urls_t u;
+    setup_urls_load(&u);
+    int prod = file_exists_min(EGL_KEYS "/prod.keys", 32);
+    int title = file_exists_min(EGL_KEYS "/title.keys", 32);
+    int cfg = (u.prod_keys[0] != 0 || u.title_keys[0] != 0);
+    cJSON_AddBoolToObject(o, "prod", prod);
+    cJSON_AddBoolToObject(o, "title", title);
+    cJSON_AddBoolToObject(o, "configured", cfg);
+    cJSON_AddStringToObject(o, "configPath", SETUP_URLS_FILE);
+    pthread_mutex_lock(&g_keys_lock);
+    cJSON_AddStringToObject(o, "state", g_keys_state);
+    cJSON_AddStringToObject(o, "message", g_keys_msg);
+    pthread_mutex_unlock(&g_keys_lock);
+}
+
+static int fetch_one_key_file(const char* url, const char* dest_name, char* err, size_t errcap) {
+    char* data = NULL;
+    size_t len = 0;
+    long st = 0;
+    if (curl_get_mem(url, &data, &len, &st, 30, 2 * 1024 * 1024) != 0 || st != 200 || !data) {
+        snprintf(err, errcap, "%s download failed (HTTP %ld)", dest_name, st);
+        free(data);
+        return -1;
+    }
+    const char* p = data;
+    while (p < data + len && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    if (len < 32 || (p < data + len && *p == '<') || !memchr(data, '=', len)) {
+        snprintf(err, errcap, "%s response is not a valid keys file", dest_name);
+        free(data);
+        return -1;
+    }
+    char dest[256], tmp[270];
+    snprintf(dest, sizeof dest, "%s/%s", EGL_KEYS, dest_name);
+    snprintf(tmp, sizeof tmp, "%s.tmp", dest);
+    FILE* f = fopen(tmp, "wb");
+    if (!f) {
+        snprintf(err, errcap, "cannot write %s (%d)", dest, errno);
+        free(data);
+        return -1;
+    }
+    int ok = (fwrite(data, 1, len, f) == len);
+    if (ok) ok = (fflush(f) == 0);
+    if (ok) fsync(fileno(f));
+    if (fclose(f) != 0) ok = 0;
+    free(data);
+    if (!ok || rename(tmp, dest) != 0) {
+        unlink(tmp);
+        snprintf(err, errcap, "could not save %s", dest_name);
+        return -1;
+    }
+    slog("keys: saved %s (%zu bytes)", dest, len);
+    return 0;
+}
+
+typedef struct {
+    setup_urls_t u;
+    int force;
+} keys_job_t;
+
+static void* keys_fetch_thread(void* arg) {
+    keys_job_t* kj = (keys_job_t*)arg;
+    mkdir_p(EGL_KEYS);
+    int updated = 0, skipped = 0;
+    char err[200] = {0};
+
+    if (kj->u.prod_keys[0]) {
+        if (!kj->force && file_exists_min(EGL_KEYS "/prod.keys", 32)) {
+            skipped++;
+        } else {
+            keys_set_state("downloading", "Downloading prod.keys...");
+            if (fetch_one_key_file(kj->u.prod_keys, "prod.keys", err, sizeof err) != 0) goto fail;
+            updated++;
+        }
+    }
+    if (kj->u.title_keys[0]) {
+        if (!kj->force && file_exists_min(EGL_KEYS "/title.keys", 32)) {
+            skipped++;
+        } else {
+            keys_set_state("downloading", "Downloading title.keys...");
+            if (fetch_one_key_file(kj->u.title_keys, "title.keys", err, sizeof err) != 0) goto fail;
+            updated++;
+        }
+    }
+    {
+        char msg[160];
+        if (updated > 0) snprintf(msg, sizeof msg, "Downloaded %d key file(s)", updated);
+        else if (skipped > 0) snprintf(msg, sizeof msg, "Keys already present");
+        else snprintf(msg, sizeof msg, "No key URLs configured");
+        keys_set_state("done", msg);
+    }
+    free(kj);
+    pthread_mutex_lock(&g_keys_lock);
+    g_keys_running = 0;
+    pthread_mutex_unlock(&g_keys_lock);
+    return NULL;
+fail:
+    slog("keys: %s", err[0] ? err : "failed");
+    keys_set_state("error", err[0] ? err : "keys download failed");
+    free(kj);
+    pthread_mutex_lock(&g_keys_lock);
+    g_keys_running = 0;
+    pthread_mutex_unlock(&g_keys_lock);
+    return NULL;
+}
+
+static int keys_fetch_start(int force, char* err, size_t errcap) {
+    setup_urls_t u;
+    setup_urls_load(&u);
+    if (!u.prod_keys[0] && !u.title_keys[0]) {
+        snprintf(err, errcap, "Set prod_keys= / title_keys= in %s", SETUP_URLS_FILE);
+        return -1;
+    }
+    int need_prod = u.prod_keys[0] && (force || !file_exists_min(EGL_KEYS "/prod.keys", 32));
+    int need_title = u.title_keys[0] && (force || !file_exists_min(EGL_KEYS "/title.keys", 32));
+    if (!need_prod && !need_title) {
+        keys_set_state("done", "Keys already present");
+        return 0;
+    }
+    pthread_mutex_lock(&g_keys_lock);
+    if (g_keys_running) {
+        pthread_mutex_unlock(&g_keys_lock);
+        return 0;
+    }
+    g_keys_running = 1;
+    snprintf(g_keys_state, sizeof g_keys_state, "downloading");
+    snprintf(g_keys_msg, sizeof g_keys_msg, "Starting keys download...");
+    pthread_mutex_unlock(&g_keys_lock);
+
+    keys_job_t* kj = malloc(sizeof *kj);
+    if (!kj) {
+        pthread_mutex_lock(&g_keys_lock);
+        g_keys_running = 0;
+        pthread_mutex_unlock(&g_keys_lock);
+        snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    kj->u = u;
+    kj->force = force;
+    pthread_t th;
+    if (pthread_create(&th, NULL, keys_fetch_thread, kj) != 0) {
+        free(kj);
+        pthread_mutex_lock(&g_keys_lock);
+        g_keys_running = 0;
+        pthread_mutex_unlock(&g_keys_lock);
+        snprintf(err, errcap, "could not start keys thread");
+        return -1;
+    }
+    pthread_detach(th);
+    return 1;
+}
+
+static void keys_boot_check(void) {
+    setup_urls_t u;
+    setup_urls_load(&u);
+    int missing_prod = !file_exists_min(EGL_KEYS "/prod.keys", 32) && u.prod_keys[0];
+    int missing_title = !file_exists_min(EGL_KEYS "/title.keys", 32) && u.title_keys[0];
+    if (!missing_prod && !missing_title) return;
+    char err[200] = {0};
+    if (keys_fetch_start(0, err, sizeof err) > 0)
+        slog("keys: missing key file(s) - downloading from %s", SETUP_URLS_FILE);
+}
+
+static int fw_count_ncas(void) {
+    DIR* d = opendir(EGL_FW);
+    if (!d) return 0;
+    int n = 0;
+    struct dirent* e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        if (ends_ci(e->d_name, ".nca")) n++;
+    }
+    closedir(d);
+    return n;
+}
+
+static void fw_read_ver(char* out, size_t cap) {
+    out[0] = 0;
+    FILE* f = fopen(FW_VER_FILE, "r");
+    if (!f) return;
+    if (fgets(out, (int)cap, f)) trim_ws(out);
+    fclose(f);
+}
+
+static void fw_set_state(const char* st, const char* msg) {
+    pthread_mutex_lock(&g_fw_lock);
+    snprintf(g_fw_state, sizeof g_fw_state, "%s", st ? st : "idle");
+    snprintf(g_fw_msg, sizeof g_fw_msg, "%s", msg ? msg : "");
+    pthread_mutex_unlock(&g_fw_lock);
+}
+
+static void fw_status_json(cJSON* o) {
+    setup_urls_t u;
+    setup_urls_load(&u);
+    int ncas = fw_count_ncas();
+    char ver[40] = {0};
+    fw_read_ver(ver, sizeof ver);
+    cJSON_AddBoolToObject(o, "installed", ncas > 0);
+    cJSON_AddNumberToObject(o, "ncaCount", ncas);
+    cJSON_AddStringToObject(o, "version", ver);
+    cJSON_AddBoolToObject(o, "configured", u.firmware[0] != 0);
+    cJSON_AddStringToObject(o, "configPath", SETUP_URLS_FILE);
+    pthread_mutex_lock(&g_fw_lock);
+    cJSON_AddStringToObject(o, "state", g_fw_state);
+    cJSON_AddStringToObject(o, "message", g_fw_msg);
+    cJSON_AddNumberToObject(o, "got", (double)g_fw_got);
+    cJSON_AddNumberToObject(o, "total", (double)g_fw_total);
+    cJSON_AddNumberToObject(o, "extracted", g_fw_extracted);
+    pthread_mutex_unlock(&g_fw_lock);
+}
+
+typedef struct {
+    int fd;
+    long long got;
+    int write_err;
+} fw_dl_t;
+
+static size_t fw_write_cb(char* data, size_t size, size_t n, void* ud) {
+    fw_dl_t* d = (fw_dl_t*)ud;
+    size_t len = size * n, off = 0;
+    while (off < len) {
+        ssize_t w = write(d->fd, data + off, len - off);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            d->write_err = errno ? errno : EIO;
+            return 0;
+        }
+        off += (size_t)w;
+    }
+    d->got += (long long)len;
+    pthread_mutex_lock(&g_fw_lock);
+    g_fw_got = d->got;
+    pthread_mutex_unlock(&g_fw_lock);
+    return len;
+}
+
+static int fw_prog_cb(void* ud, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
+    (void)ud; (void)dn; (void)ut; (void)un;
+    if (dt > 0) {
+        pthread_mutex_lock(&g_fw_lock);
+        g_fw_total = (long long)dt;
+        pthread_mutex_unlock(&g_fw_lock);
+    }
+    return 0;
+}
+
+static void* fw_fetch_thread(void* arg) {
+    setup_urls_t* u = (setup_urls_t*)arg;
+    mkdir_p(DL_DIR);
+    mkdir_p(EGL_FW);
+    char part[300];
+    snprintf(part, sizeof part, "%s/firmware.zip.part", DL_DIR);
+    unlink(part);
+
+    fw_set_state("downloading", "Downloading firmware archive...");
+    int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) {
+        fw_set_state("error", "cannot create temporary firmware file");
+        goto done;
+    }
+    fw_dl_t d = {.fd = fd};
+    CURL* c = curl_new();
+    if (!c) {
+        close(fd);
+        unlink(part);
+        fw_set_state("error", "curl init failed");
+        goto done;
+    }
+    curl_common(c, 600);
+    curl_easy_setopt(c, CURLOPT_URL, u->firmware);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, fw_write_cb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &d);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, fw_prog_cb);
+    CURLcode crc = curl_easy_perform(c);
+    long st = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &st);
+    curl_dispose(c);
+    close(fd);
+
+    if (crc != CURLE_OK || st != 200 || d.write_err) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "firmware download failed (HTTP %ld, rc=%d)", st, (int)crc);
+        unlink(part);
+        fw_set_state("error", msg);
+        slog("firmware: %s", msg);
+        goto done;
+    }
+    if (!dl_file_magic_ok(part)) {
+        unlink(part);
+        fw_set_state("error", "downloaded file is not a valid archive");
+        slog("firmware: downloaded file rejected by magic check");
+        goto done;
+    }
+    fw_set_state("extracting", "Extracting firmware NCAs...");
+    g_fw_extracted = 0;
+    char err[200] = {0};
+    int count = extract_firmware_archive(part, EGL_FW, &g_fw_extracted, err, sizeof err);
+    unlink(part);
+    if (count <= 0) {
+        fw_set_state("error", err[0] ? err : "no .nca files found in archive");
+        slog("firmware: extract failed (%s)", err[0] ? err : "0 ncas");
+        goto done;
+    }
+    {
+        mkdir_p(DATA_ROOT);
+        FILE* vf = fopen(FW_VER_FILE, "w");
+        if (vf) {
+            fprintf(vf, "%s\n", u->firmware_ver[0] ? u->firmware_ver : "installed");
+            fclose(vf);
+        }
+        char msg[160];
+        snprintf(msg, sizeof msg, "Extracted %d NCA files", count);
+        fw_set_state("done", msg);
+        slog("firmware: %s -> %s", msg, EGL_FW);
+    }
+done:
+    free(u);
+    pthread_mutex_lock(&g_fw_lock);
+    g_fw_running = 0;
+    pthread_mutex_unlock(&g_fw_lock);
+    return NULL;
+}
+
+static int fw_fetch_start(char* err, size_t errcap) {
+    setup_urls_t u;
+    setup_urls_load(&u);
+    if (!u.firmware[0]) {
+        snprintf(err, errcap, "Set firmware= in %s", SETUP_URLS_FILE);
+        return -1;
+    }
+    pthread_mutex_lock(&g_fw_lock);
+    if (g_fw_running) {
+        pthread_mutex_unlock(&g_fw_lock);
+        return 0;
+    }
+    g_fw_running = 1;
+    g_fw_got = 0;
+    g_fw_total = 0;
+    g_fw_extracted = 0;
+    snprintf(g_fw_state, sizeof g_fw_state, "downloading");
+    snprintf(g_fw_msg, sizeof g_fw_msg, "Starting firmware download...");
+    pthread_mutex_unlock(&g_fw_lock);
+
+    setup_urls_t* arg = malloc(sizeof *arg);
+    if (!arg) {
+        pthread_mutex_lock(&g_fw_lock);
+        g_fw_running = 0;
+        pthread_mutex_unlock(&g_fw_lock);
+        snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    *arg = u;
+    pthread_t th;
+    if (pthread_create(&th, NULL, fw_fetch_thread, arg) != 0) {
+        free(arg);
+        pthread_mutex_lock(&g_fw_lock);
+        g_fw_running = 0;
+        pthread_mutex_unlock(&g_fw_lock);
+        snprintf(err, errcap, "could not start firmware thread");
+        return -1;
+    }
+    pthread_detach(th);
+    return 1;
+}
+
 /* ------------------------------------------------------------------ HTTP server */
 
 static int send_all_fd(int fd, const char* data, size_t len) {
@@ -8308,7 +8770,62 @@ static void handle_api(int fd, const char* method, const char* path, const char*
         free(refs);
         free(titles);
         cJSON_AddItemToObject(o, "files", arr);
+        {
+            cJSON* ko = cJSON_CreateObject();
+            keys_status_json(ko);
+            cJSON_AddItemToObject(o, "keys", ko);
+            cJSON* fo = cJSON_CreateObject();
+            fw_status_json(fo);
+            cJSON_AddItemToObject(o, "firmware", fo);
+        }
         respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strcmp(path, "/api/keys")) {
+        cJSON* o = cJSON_CreateObject();
+        keys_status_json(o);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strcmp(path, "/api/keys/fetch") && !strcmp(method, "POST")) {
+        int force = 1;
+        if (body && bodylen) {
+            cJSON* root = cJSON_ParseWithLength(body, bodylen);
+            if (root) {
+                cJSON* fv = cJSON_GetObjectItemCaseSensitive(root, "force");
+                if (cJSON_IsBool(fv)) force = cJSON_IsTrue(fv);
+                cJSON_Delete(root);
+            }
+        }
+        char err[200] = {0};
+        int rc = keys_fetch_start(force, err, sizeof err);
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", rc >= 0);
+        cJSON_AddBoolToObject(o, "started", rc > 0);
+        if (rc < 0) cJSON_AddStringToObject(o, "error", err);
+        keys_status_json(o);
+        respond_json(fd, rc >= 0 ? 200 : 409, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strcmp(path, "/api/firmware")) {
+        cJSON* o = cJSON_CreateObject();
+        fw_status_json(o);
+        respond_json(fd, 200, o);
+        cJSON_Delete(o);
+        return;
+    }
+    if (!strcmp(path, "/api/firmware/fetch") && !strcmp(method, "POST")) {
+        char err[200] = {0};
+        int rc = fw_fetch_start(err, sizeof err);
+        cJSON* o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "ok", rc >= 0);
+        cJSON_AddBoolToObject(o, "started", rc > 0);
+        if (rc < 0) cJSON_AddStringToObject(o, "error", err);
+        fw_status_json(o);
+        respond_json(fd, rc >= 0 ? 200 : 409, o);
         cJSON_Delete(o);
         return;
     }
@@ -8421,6 +8938,8 @@ int switchd_main(void) {
     slog("switchd %s starting", SVC_VERSION);
     refresh_space();
     curl_global_init(CURL_GLOBAL_DEFAULT);
+    setup_urls_ensure_template();
+    keys_boot_check();
     load_catalog();
     load_library();
     /* Bring back the release announced before a service restart so a prompt

@@ -876,3 +876,130 @@ int extract_archive(extract_req_t* req) {
     snprintf(req->err, sizeof req->err, "%s", last_err);
     return -1;
 }
+
+/* Firmware zip extraction ported from OdobGames/switch-store (GPL-3.0, commit f492a8f). */
+static int fw_nca_target_name(const char* pathname, char* out, size_t cap) {
+    if (!pathname || !pathname[0]) return 0;
+    size_t len = strlen(pathname);
+    if (ends_ci(pathname, ".nca")) {
+        safe_filename(pathname, out, cap);
+        return ends_ci(out, ".nca");
+    }
+    /* Directory-style firmware dumps: <32hex>.nca/00 or <32hex>.cnmt.nca/00 */
+    if (len > 7 && ends_ci(pathname, ".nca/00")) {
+        char parent[512];
+        size_t plen = len - 3;
+        if (plen >= sizeof parent) plen = sizeof parent - 1;
+        memcpy(parent, pathname, plen);
+        parent[plen] = 0;
+        safe_filename(parent, out, cap);
+        return ends_ci(out, ".nca");
+    }
+    return 0;
+}
+
+int extract_firmware_archive(const char* archive_path, const char* dest_dir,
+                             volatile int* extracted_out, char* err, size_t errcap) {
+    if (err && errcap) err[0] = 0;
+    if (extracted_out) *extracted_out = 0;
+    mkdir_p(dest_dir);
+
+    struct archive* a = archive_read_new();
+    if (!a) {
+        if (err && errcap) snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+    archive_read_support_filter_all(a);
+    archive_read_support_format_all(a);
+    if (archive_read_open_filename(a, archive_path, 2 * 1024 * 1024) != ARCHIVE_OK) {
+        if (err && errcap)
+            snprintf(err, errcap, "cannot open firmware zip: %s",
+                     archive_error_string(a) ? archive_error_string(a) : "bad archive");
+        archive_read_free(a);
+        return -1;
+    }
+
+    unsigned char* buf = malloc(256 * 1024);
+    if (!buf) {
+        archive_read_free(a);
+        if (err && errcap) snprintf(err, errcap, "out of memory");
+        return -1;
+    }
+
+    struct archive_entry* entry = NULL;
+    int rc;
+    int count = 0;
+    while ((rc = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
+        if (archive_entry_filetype(entry) != AE_IFREG) continue;
+        const char* pathname = archive_entry_pathname(entry);
+        char name[300];
+        if (!fw_nca_target_name(pathname, name, sizeof name)) {
+            archive_read_data_skip(a);
+            continue;
+        }
+        char dest[600], part[640];
+        snprintf(dest, sizeof dest, "%s/%s", dest_dir, name);
+        snprintf(part, sizeof part, "%s.part", dest);
+        int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (fd < 0) {
+            if (err && errcap) snprintf(err, errcap, "cannot write %s (%d)", name, errno);
+            free(buf);
+            archive_read_close(a);
+            archive_read_free(a);
+            return -1;
+        }
+        ssize_t n;
+        while ((n = archive_read_data(a, buf, 256 * 1024)) > 0) {
+            ssize_t off = 0;
+            while (off < n) {
+                ssize_t w = write(fd, buf + off, (size_t)(n - off));
+                if (w <= 0) {
+                    if (errno == EINTR) continue;
+                    close(fd);
+                    unlink(part);
+                    free(buf);
+                    if (err && errcap) snprintf(err, errcap, "disk write failed (%d)", errno);
+                    archive_read_close(a);
+                    archive_read_free(a);
+                    return -1;
+                }
+                off += w;
+            }
+        }
+        if (n < 0) {
+            close(fd);
+            unlink(part);
+            free(buf);
+            if (err && errcap)
+                snprintf(err, errcap, "firmware extract error: %s",
+                         archive_error_string(a) ? archive_error_string(a) : "bad data");
+            archive_read_close(a);
+            archive_read_free(a);
+            return -1;
+        }
+        close(fd);
+        if (rename(part, dest) != 0) {
+            unlink(part);
+            free(buf);
+            if (err && errcap) snprintf(err, errcap, "rename failed (%d)", errno);
+            archive_read_close(a);
+            archive_read_free(a);
+            return -1;
+        }
+        count++;
+        if (extracted_out) *extracted_out = count;
+    }
+
+    free(buf);
+    if (rc != ARCHIVE_EOF && count == 0) {
+        if (err && errcap)
+            snprintf(err, errcap, "firmware archive error: %s",
+                     archive_error_string(a) ? archive_error_string(a) : "corrupt");
+        archive_read_close(a);
+        archive_read_free(a);
+        return -1;
+    }
+    archive_read_close(a);
+    archive_read_free(a);
+    return count;
+}

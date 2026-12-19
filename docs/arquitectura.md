@@ -76,6 +76,7 @@ descomprimido no contiene `.nsp/.xci/.nsz/.nup`. No hay opción en la app para r
 | `/data/switchstore/catalog.tsv` | Catálogo y estado |
 | `/data/switchstore/posts`, `covers` | Cachés |
 | `/data/switchstore/drive.txt` | Disco elegido para descargar |
+| `/data/switchstore/setup-urls.txt` | URLs opcionales del usuario para `prod.keys`, `title.keys` y firmware (sin URLs incluidas) |
 | `/mnt/usbN/.actionman`, `/mnt/extN/.actionman` | Descargas en curso en otros discos |
 | `/data/switchstore/downloads` | Descargas en curso; se vacía al arrancar y tras cada extracción |
 | `/data/switchstore/library.tsv`, `library-files.tsv` | Juegos instalados |
@@ -86,10 +87,10 @@ descomprimido no contiene `.nsp/.xci/.nsz/.nup`. No hay opción en la app para r
 ## API del servicio
 
 Lectura: `/api/status`, `/api/categories`, `/api/catalog`, `/api/game/<id>`, `/api/cover/<id>`,
-`/api/jobs`, `/api/job/<id>`, `/api/library`, `/api/update/status`, `/api/diag/status`.
+`/api/jobs`, `/api/job/<id>`, `/api/library`, `/api/keys`, `/api/firmware`, `/api/update/status`, `/api/diag/status`.
 
 Acciones: `/api/download`, `/api/pause/<id>`, `/api/resume/<id>`, `/api/cancel/<id>`,
-`/api/library/delete`, `/api/drives`, `/api/jobs/clear`, `/api/update/check`, `/api/update/install`, `/api/diag/upload`, `/api/shutdown`.
+`/api/library/delete`, `/api/drives`, `/api/jobs/clear`, `/api/keys/fetch`, `/api/firmware/fetch`, `/api/update/check`, `/api/update/install`, `/api/diag/upload`, `/api/shutdown`.
 
 ## Problemas detectados leyendo el código
 

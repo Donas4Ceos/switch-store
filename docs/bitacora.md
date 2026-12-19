@@ -45,11 +45,12 @@ actualizado: 2026-12-18
 - `2.9.18-mods.9`, copiada a `/data/homebrew/PPSA99422` y arrancada en la consola (reemplazó al servicio `mods.8` sin errores; catálogo cargado con 12192 juegos): lee el nombre y el número dentro del `.nsp`, `.nsz` o `.xci` con el `prod.keys` de la consola, sin
   depender de EglantinePS5. Probado en el PC con archivos de ejemplo cifrados; falta comprobar un juego real en Library desde la consola.
 - `2.9.18-mods.10` (rama `odob-ports` desde `mods`): portados de `OdobGames/switch-store` (GPL-3.0, `f492a8f`) el conversor automático `.nsz` → `.nsp` (`native/service/nsz.c`, sin `prod.keys`), el escritor asíncrono de 16 MB y la ruta rápida RAR5 Store (`extract.c`, manteniendo el enrutado de `updates/`), hasta 3 mirrors de respaldo automáticos por descarga (`switchd.c` + `main.c`) y abrir la ficha o buscar en la tienda desde Library con `L3` (`wpId` en `/api/library`). No se portaron `/api/keys/fetch` ni `/api/firmware/fetch` (claves/firmware propietarios de Nintendo). Copiada a `/data/homebrew/PPSA99422` y arrancada en la consola (reemplazó a `switchd 2.9.18` sin errores; catálogo cargado con 12200 juegos, sin diagnósticos ni autoactualización).
+- `2.9.18-mods.11` (rama `odob-ports`): añadida la sección **Keys & Firmware** en Library y los endpoints `/api/keys`, `/api/keys/fetch`, `/api/firmware`, `/api/firmware/fetch` + `extract_firmware_archive` (sin ninguna URL incluida en el código). Todo se lee de `/data/switchstore/setup-urls.txt` (plantilla comentada creada al arrancar); si faltan `prod.keys` o `title.keys` y su URL está configurada, se descargan al iniciar sin sobrescribir las existentes. Sin desplegar.
 
 ## Pendiente
 
 - [x] Completar el SDK en `.deps/` y compilar la v2.9.18 sin cambios
 - [x] Abrir `2.9.18-mods` en la consola y revisar los registros
 - [ ] Comprobar un juego real en Library con `2.9.18-mods.9` (copiada y arrancada en la consola)
-- [ ] Probar en la consola las funciones de `2.9.18-mods.10` (`.nsz`, RAR5, fallback de mirrors y `L3` en Library)
+- [ ] Probar en la consola `2.9.18-mods.11` (`.nsz`, RAR5, fallback de mirrors, `L3` y pestaña `Keys & Firmware`)
 - [ ] Ver `roadmap.md`

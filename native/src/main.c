@@ -36,7 +36,7 @@
 #include "audio.h"
 #include "brand_am.h"
 
-#define APP_VERSION "2.9.18-mods.10" /* NO-PR: must match SVC_VERSION */
+#define APP_VERSION "2.9.18-mods.11" /* NO-PR: must match SVC_VERSION */
 #define SERVICE_BASE "http://127.0.0.1:34279"
 /* The title's own package is mounted read-only at /app0 on every loader
    (ShadowMountPlus, fake apps), so the bundled payloads live there. /data is
@@ -184,7 +184,7 @@ typedef struct { char key[12]; char label[32]; char path[96]; double free_b, tot
 typedef enum {
     J_NONE = 0, J_STATUS, J_CATS, J_CATALOG, J_COVER, J_DETAIL, J_START_DL, J_START_TEST, J_JOB, J_JOBS,
     J_CANCEL, J_PAUSE, J_RESUME, J_CLEAR, J_OPENED, J_START_SVC, J_STOP_SVC, J_LIB, J_LIB_DEL, J_APPLY_UPD, J_UPD_CHECK,
-    J_UPD_INSTALL, J_DIAG, J_DRIVES
+    J_UPD_INSTALL, J_DIAG, J_DRIVES, J_FETCH_KEYS, J_FETCH_FW
 } jkind_t;
 
 typedef struct job {
@@ -216,6 +216,11 @@ typedef struct job {
     egl_entry_t l_roms[120];
     egl_entry_t l_upd[120];
     int l_roms_n, l_upd_n;
+    int l_keys_prod, l_keys_title, l_keys_cfg;
+    char l_keys_state[24], l_keys_msg[200];
+    int l_fw_installed, l_fw_ncas, l_fw_cfg, l_fw_extracted;
+    char l_fw_ver[40], l_fw_state[24], l_fw_msg[200];
+    double l_fw_got, l_fw_total;
 
     /* download destinations */
     drive_item_t drives[DRIVES_MAX];
@@ -366,11 +371,16 @@ typedef struct {
     int have_n, have_replace; /* files the chosen title already has */
     char have[300];
 
-    /* library: 0 = Games (roms), 1 = Updates & DLC (updates); one cursor and
-       scroll position per section so switching back remembers where you were */
+    /* library: 0 = Games (roms), 1 = Updates & DLC (updates), 2 = Keys & Firmware;
+       one cursor and scroll position per section */
     int lib_sec;
-    int lib_sel[2];
-    int lib_top[2];
+    int lib_sel[3];
+    int lib_top[3];
+    int keys_prod, keys_title, keys_cfg;
+    char keys_state[24], keys_msg[200];
+    int fw_installed, fw_ncas, fw_cfg, fw_extracted;
+    char fw_ver[40], fw_state[24], fw_msg[200];
+    double fw_got, fw_total;
     int lib_pending;
     unsigned int lib_last_poll;
     int lib_confirm; /* 0 none, 1 confirm delete, 2 delete request in flight */
@@ -1089,9 +1099,46 @@ static int thread_main(void* arg) {
                     snprintf(dst->title, sizeof dst->title, "%s", jstr(jget(it, "title"), ""));
                     dst->wp_id = jint(jget(it, "wpId"), 0);
                 }
+                jval* ko = jget(root, "keys");
+                if (ko) {
+                    j->l_keys_prod = jbool(jget(ko, "prod"), 0);
+                    j->l_keys_title = jbool(jget(ko, "title"), 0);
+                    j->l_keys_cfg = jbool(jget(ko, "configured"), 0);
+                    snprintf(j->l_keys_state, sizeof j->l_keys_state, "%s", jstr(jget(ko, "state"), "idle"));
+                    snprintf(j->l_keys_msg, sizeof j->l_keys_msg, "%s", jstr(jget(ko, "message"), ""));
+                }
+                jval* fo = jget(root, "firmware");
+                if (fo) {
+                    j->l_fw_installed = jbool(jget(fo, "installed"), 0);
+                    j->l_fw_ncas = jint(jget(fo, "ncaCount"), 0);
+                    j->l_fw_cfg = jbool(jget(fo, "configured"), 0);
+                    j->l_fw_extracted = jint(jget(fo, "extracted"), 0);
+                    snprintf(j->l_fw_ver, sizeof j->l_fw_ver, "%s", jstr(jget(fo, "version"), ""));
+                    snprintf(j->l_fw_state, sizeof j->l_fw_state, "%s", jstr(jget(fo, "state"), "idle"));
+                    snprintf(j->l_fw_msg, sizeof j->l_fw_msg, "%s", jstr(jget(fo, "message"), ""));
+                    j->l_fw_got = jnum(jget(fo, "got"), 0);
+                    j->l_fw_total = jnum(jget(fo, "total"), 0);
+                }
                 json_free(root);
                 j->ok = 1;
             }
+        }
+    } else if (j->kind == J_FETCH_KEYS || j->kind == J_FETCH_FW) {
+        int is_fw = (j->kind == J_FETCH_FW);
+        snprintf(url, sizeof url, "%s/api/%s/fetch", SERVICE_BASE, is_fw ? "firmware" : "keys");
+        if (http_request("POST", url, NULL, "{}", &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
+        else {
+            if (r.body) {
+                jval* root = json_parse(r.body);
+                if (root) {
+                    const char* e = jstr(jget(root, "error"), "");
+                    if (e && *e) snprintf(j->err, sizeof j->err, "%s", e);
+                    json_free(root);
+                }
+            }
+            j->ok = (r.status == 200);
+            if (!j->ok && !j->err[0]) snprintf(j->err, sizeof j->err, "HTTP %d", r.status);
+            http_resp_free(&r);
         }
     } else if (j->kind == J_DRIVES) {
         /* s1 empty = read the drives, else the body that saves the default */
@@ -1736,6 +1783,22 @@ static void open_drives(int mode) {
     app.ndrives = 0;
     app.have_n = 0;
     request_drives(NULL);
+}
+
+static void request_fetch_keys(void) {
+    if (g_job) return;
+    job_t* j = calloc(1, sizeof(job_t));
+    if (!j) return;
+    j->kind = J_FETCH_KEYS;
+    start_job(j);
+}
+
+static void request_fetch_fw(void) {
+    if (g_job) return;
+    job_t* j = calloc(1, sizeof(job_t));
+    if (!j) return;
+    j->kind = J_FETCH_FW;
+    start_job(j);
 }
 
 /* Ask the service to delete the file currently confirmed in the Library tab.
@@ -2401,12 +2464,37 @@ static void consume_job(job_t* j) {
             memcpy(g_egl_upd, j->l_upd, sizeof(egl_entry_t) * (size_t)j->l_upd_n);
             g_egl_roms_n = j->l_roms_n;
             g_egl_upd_n = j->l_upd_n;
+            app.keys_prod = j->l_keys_prod;
+            app.keys_title = j->l_keys_title;
+            app.keys_cfg = j->l_keys_cfg;
+            snprintf(app.keys_state, sizeof app.keys_state, "%s", j->l_keys_state);
+            snprintf(app.keys_msg, sizeof app.keys_msg, "%s", j->l_keys_msg);
+            app.fw_installed = j->l_fw_installed;
+            app.fw_ncas = j->l_fw_ncas;
+            app.fw_cfg = j->l_fw_cfg;
+            app.fw_extracted = j->l_fw_extracted;
+            snprintf(app.fw_ver, sizeof app.fw_ver, "%s", j->l_fw_ver);
+            snprintf(app.fw_state, sizeof app.fw_state, "%s", j->l_fw_state);
+            snprintf(app.fw_msg, sizeof app.fw_msg, "%s", j->l_fw_msg);
+            app.fw_got = j->l_fw_got;
+            app.fw_total = j->l_fw_total;
             if (prev_roms != g_egl_roms_n || prev_upd != g_egl_upd_n)
                 logmsg("library: %d game(s), %d update(s) on disk%s%s", g_egl_roms_n, g_egl_upd_n,
                        g_egl_roms_n > 0 ? " - " : "", g_egl_roms_n > 0 ? g_egl_roms[0].name : "");
         } else {
             logmsg("library refresh failed: %s", j->err);
         }
+    } else if (j->kind == J_FETCH_KEYS || j->kind == J_FETCH_FW) {
+        int is_fw = (j->kind == J_FETCH_FW);
+        if (j->ok) {
+            snprintf(app.lib_note, sizeof app.lib_note, "%s", is_fw ? "Firmware download started" : "Keys download started");
+            app.lib_note_err = 0;
+        } else {
+            snprintf(app.lib_note, sizeof app.lib_note, "%s", j->err[0] ? j->err : "Set URLs in /data/switchstore/setup-urls.txt");
+            app.lib_note_err = 1;
+        }
+        app.lib_note_ms = SDL_GetTicks();
+        app.lib_last_poll = 0;
     } else if (j->kind == J_DRIVES) {
         app.drv_loading = 0;
         /* the window was closed and opened for something else meanwhile */
@@ -3890,6 +3978,13 @@ static void draw_library(void) {
         else
             snprintf(up, sizeof up, "Auto-update  ·  %s", app.upd_msg[0] ? app.upd_msg : app.upd_state);
         ui_text(F_SM, 102, 214, up, C_AMBER);
+    } else {
+        char st[220];
+        snprintf(st, sizeof st, "Keys: %s / %s  ·  Firmware: %s",
+                 app.keys_prod ? "prod.keys" : "no prod.keys",
+                 app.keys_title ? "title.keys" : "no title.keys",
+                 app.fw_installed ? (app.fw_ver[0] ? app.fw_ver : "installed") : "missing");
+        ui_text(F_SM, 102, 214, st, (app.keys_prod && app.fw_installed) ? C_GREEN : C_TEXT3);
     }
 
     if (app.free_known && app.free_bytes > 0) {
@@ -3917,21 +4012,25 @@ static void draw_library(void) {
         }
     }
 
-    /* section tabs: Games | Updates & DLC (L1/R1 or left/right) */
-    int sec = app.lib_sec ? 1 : 0;
-    egl_entry_t* list = sec ? g_egl_upd : g_egl_roms;
-    int n = sec ? g_egl_upd_n : g_egl_roms_n;
+    /* section tabs: Games | Updates & DLC | Keys & Firmware (L1/R1 or left/right) */
+    int sec = app.lib_sec;
+    if (sec < 0) sec = 0;
+    if (sec > 2) sec = 2;
+    egl_entry_t* list = sec == 1 ? g_egl_upd : g_egl_roms;
+    int n = sec == 2 ? 2 : (sec == 1 ? g_egl_upd_n : g_egl_roms_n);
+    int missing_kf = (!app.keys_prod ? 1 : 0) + (!app.fw_installed ? 1 : 0);
 
     const int sy = 258, sh = 50;
     int sx = 100;
     sx += draw_lib_segment(sx, sy, sh, "Games", g_egl_roms_n, sec == 0) + 14;
-    draw_lib_segment(sx, sy, sh, "Updates & DLC", g_egl_upd_n, sec == 1);
+    sx += draw_lib_segment(sx, sy, sh, "Updates & DLC", g_egl_upd_n, sec == 1) + 14;
+    draw_lib_segment(sx, sy, sh, "Keys & Firmware", missing_kf, sec == 2);
 
-    /* right side of the tab row: latest delete note (5 s) or the section total */
+    /* right side of the tab row: latest note (5 s) or the section total */
     int trow = sy + (sh - ui_text_h(F_SM)) / 2 - 1;
     if (app.lib_note[0] && (unsigned int)(SDL_GetTicks() - app.lib_note_ms) < 5000u) {
         ui_text_right_clip(F_SM, 1820, trow, 760, app.lib_note, app.lib_note_err ? C_RED2 : C_GREEN);
-    } else {
+    } else if (sec < 2) {
         double total = 0;
         for (int i = 0; i < n; i++) total += (double)list[i].size;
         char tb[32];
@@ -3939,6 +4038,8 @@ static void draw_library(void) {
         char line[96];
         snprintf(line, sizeof line, "%d file%s  ·  %s", n, n == 1 ? "" : "s", tb);
         ui_text_right(F_SM, 1820, trow, line, C_TEXT3);
+    } else {
+        ui_text_right(F_SM, 1820, trow, "/data/switchstore/setup-urls.txt", C_TEXT3);
     }
 
     /* list panel */
@@ -3946,7 +4047,68 @@ static void draw_library(void) {
     ui_round_rect_grad(px, py, pw, ph, 20, 0xFF1A1A1Eu, 0xFF101012u);
     ui_round_rect_outline(px, py, pw, ph, 20, 1, C_LINE);
 
-    if (n == 0) {
+    if (sec == 2) {
+        int sel = app.lib_sel[2];
+        if (sel < 0) sel = 0;
+        if (sel > 1) sel = 1;
+        app.lib_sel[2] = sel;
+        const int rx = 116, rw = 1688, rh = 118, gap = 14, y0 = py + 24;
+        for (int r = 0; r < 2; r++) {
+            int is_sel = (r == sel);
+            int y = y0 + r * (rh + gap);
+            if (is_sel) draw_focus_glow(rx, y, rw, rh, 16);
+            ui_round_rect_grad(rx, y, rw, rh, 16, is_sel ? 0xFF23232Au : 0xFF1B1B20u, 0xFF111113u);
+            ui_round_rect_outline(rx, y, rw, rh, 16, is_sel ? 2 : 1, is_sel ? 0xFFFFFFFFu : C_LINE);
+            uint32_t acc = r == 0 ? (app.keys_prod && app.keys_title ? C_GREEN : C_AMBER)
+                                  : (app.fw_installed ? C_GREEN : C_AMBER);
+            ui_round_rect(rx + 18, y + 20, 5, rh - 40, 2, acc);
+            const char* title = r == 0 ? "Download Keys (prod.keys & title.keys)" : "Download Firmware";
+            ui_text(F_TITLE, rx + 42, y + 22, title, C_TEXT);
+            char detail[260], badge[64];
+            uint32_t bcol = C_TEXT2;
+            if (r == 0) {
+                snprintf(detail, sizeof detail, "prod.keys: %s  ·  title.keys: %s%s%s",
+                         app.keys_prod ? "present" : "missing",
+                         app.keys_title ? "present" : "missing",
+                         app.keys_msg[0] ? "  ·  " : "", app.keys_msg);
+                if (!strcmp(app.keys_state, "downloading")) { snprintf(badge, sizeof badge, "Downloading..."); bcol = C_AMBER; }
+                else if (app.keys_prod && app.keys_title) { snprintf(badge, sizeof badge, "Installed"); bcol = C_GREEN; }
+                else if (!app.keys_cfg) { snprintf(badge, sizeof badge, "No URL"); bcol = C_TEXT3; }
+                else { snprintf(badge, sizeof badge, "Missing"); bcol = C_AMBER; }
+            } else {
+                char extra[120] = "";
+                if (!strcmp(app.fw_state, "downloading") && app.fw_total > 0)
+                    snprintf(extra, sizeof extra, "  ·  %.0f%%", (app.fw_got / app.fw_total) * 100.0);
+                else if (!strcmp(app.fw_state, "extracting"))
+                    snprintf(extra, sizeof extra, "  ·  %d NCAs", app.fw_extracted);
+                snprintf(detail, sizeof detail, "%d NCA file(s)%s%s%s%s%s",
+                         app.fw_ncas,
+                         app.fw_ver[0] ? "  ·  v" : "", app.fw_ver,
+                         app.fw_msg[0] ? "  ·  " : "", app.fw_msg, extra);
+                if (!strcmp(app.fw_state, "downloading")) { snprintf(badge, sizeof badge, "Downloading"); bcol = C_AMBER; }
+                else if (!strcmp(app.fw_state, "extracting")) { snprintf(badge, sizeof badge, "Extracting"); bcol = C_AMBER; }
+                else if (app.fw_installed) { snprintf(badge, sizeof badge, "Installed"); bcol = C_GREEN; }
+                else if (!app.fw_cfg) { snprintf(badge, sizeof badge, "No URL"); bcol = C_TEXT3; }
+                else { snprintf(badge, sizeof badge, "Missing"); bcol = C_AMBER; }
+            }
+            ui_text_clip(F_SM, rx + 42, y + 68, rw - 280, detail,
+                         (r == 0 ? !strcmp(app.keys_state, "error") : !strcmp(app.fw_state, "error")) ? C_RED2 : C_TEXT3);
+            ui_text_right(F_MED, rx + rw - 32, y + (rh - ui_text_h(F_MED)) / 2 - 1, badge, bcol);
+        }
+        const int ny = y0 + 2 * (rh + gap) + 28;
+        ui_round_rect(rx, ny, rw, 170, 16, 0xFF141418u);
+        ui_round_rect_outline(rx, ny, rw, 170, 16, 1, C_LINE);
+        ui_text(F_TINY, rx + 28, ny + 22, "USER CONFIGURATION", C_RED2);
+        ui_text_clip(F_SM, rx + 28, ny + 52, rw - 56,
+                     "No keys or firmware URLs are included in Action Man. Add your own URLs to /data/switchstore/setup-urls.txt:",
+                     C_TEXT2);
+        ui_text_clip(F_SM, rx + 28, ny + 90, rw - 56,
+                     "prod_keys=https://...    title_keys=https://...    firmware=https://...    firmware_ver=19.0.1",
+                     C_TEXT3);
+        ui_text_clip(F_SM, rx + 28, ny + 124, rw - 56,
+                     "Missing keys are also downloaded automatically on startup when their URL is configured. Existing keys are kept.",
+                     C_TEXT3);
+    } else if (n == 0) {
         const char* et = sec ? "No updates or DLC yet" : "No games yet";
         const char* es = sec ? "Updates and DLC are unpacked into this folder."
                              : "Pick a game in the store and download it.";
@@ -4024,18 +4186,23 @@ static void draw_library(void) {
 
     hint_t hints[10];
     int nh = 0;
-    hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Delete file"};
-    if (n > 0) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Select"};
-    if (n > 0 && app.online) {
-        int hsel = app.lib_sel[sec];
-        if (hsel < 0) hsel = 0;
-        if (hsel >= n) hsel = n - 1;
-        egl_entry_t* he = sec ? &g_egl_upd[hsel] : &g_egl_roms[hsel];
-        hints[nh++] = (hint_t){BTN_L3, BTN_NONE, he->wp_id > 0 ? "Store page" : "Find in store"};
+    if (sec == 2) {
+        hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Download"};
+        hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Select"};
+    } else {
+        hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Delete file"};
+        if (n > 0) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Select"};
+        if (n > 0 && app.online) {
+            int hsel = app.lib_sel[sec];
+            if (hsel < 0) hsel = 0;
+            if (hsel >= n) hsel = n - 1;
+            egl_entry_t* he = sec ? &g_egl_upd[hsel] : &g_egl_roms[hsel];
+            hints[nh++] = (hint_t){BTN_L3, BTN_NONE, he->wp_id > 0 ? "Store page" : "Find in store"};
+        }
     }
     hints[nh++] = (hint_t){BTN_L1, BTN_R1, "Section"};
     hints[nh++] = (hint_t){BTN_TRIANGLE, BTN_NONE, "Download drive"};
-    if (n > LIB_VIS_ROWS) hints[nh++] = (hint_t){BTN_L2, BTN_R2, "Page"};
+    if (sec < 2 && n > LIB_VIS_ROWS) hints[nh++] = (hint_t){BTN_L2, BTN_R2, "Page"};
     hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Back"};
     hints[nh++] = (hint_t){BTN_SQUARE, BTN_NONE, "Downloads"};
     hints[nh++] = (hint_t){BTN_OPTIONS, BTN_NONE, "Store"};
@@ -4722,10 +4889,22 @@ static void handle_library_input(void) {
     if (g_hits[PB_X]) { app.screen = SCR_DOWNLOADS; app.dl_last_poll = 0; return; }
     if (g_hits[PB_B] || g_hits[PB_START]) { app.screen = SCR_CATALOG; return; }
     if (g_hits[PB_L1] || g_hits[PB_R1] || g_hits[PB_LEFT] || g_hits[PB_RIGHT]) {
-        app.lib_sec = (g_hits[PB_R1] || g_hits[PB_RIGHT]) ? 1 : 0;
+        int step = (g_hits[PB_R1] || g_hits[PB_RIGHT]) ? 1 : 2;
+        app.lib_sec = (app.lib_sec + step) % 3;
         return;
     }
-    int sec = app.lib_sec ? 1 : 0;
+    int sec = app.lib_sec;
+    if (sec < 0) sec = 0;
+    if (sec > 2) sec = 2;
+    if (sec == 2) {
+        if (g_hits[PB_UP]) app.lib_sel[2] = 0;
+        if (g_hits[PB_DOWN]) app.lib_sel[2] = 1;
+        if (g_hits[PB_A] && app.online) {
+            if (app.lib_sel[2] == 0) request_fetch_keys();
+            else request_fetch_fw();
+        }
+        return;
+    }
     int n = sec ? g_egl_upd_n : g_egl_roms_n;
     if (n <= 0) return;
     int sel = app.lib_sel[sec];

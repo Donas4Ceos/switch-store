@@ -45,6 +45,15 @@
 #ifndef EGL_UPD
 #define EGL_UPD "/data/eglantineps5/updates"
 #endif
+#ifndef EGL_KEYS
+#define EGL_KEYS EGL_ROOT "/keys"
+#endif
+#ifndef EGL_FW
+#define EGL_FW EGL_ROOT "/firmware"
+#endif
+#ifndef SETUP_URLS_FILE
+#define SETUP_URLS_FILE DATA_ROOT "/setup-urls.txt"
+#endif
 
 void slog(const char* fmt, ...);
 void mkdir_p(const char* path);
@@ -87,3 +96,8 @@ int extract_update_zip(const char* zip_path, const char* stage_dir, char* err, s
 /* nsz.c: rebuild a compressed .nsz into a plain .nsp (0 on success). */
 int nsz_to_nsp(const char* in_path, const char* out_path, volatile int* cancel, volatile long long* done,
                char* err, size_t errcap);
+
+/* Extract firmware .nca files from an archive into dest_dir (flattening both
+   <id>.nca and <id>.nca/00 layouts). Returns extracted NCA count or -1. */
+int extract_firmware_archive(const char* archive_path, const char* dest_dir,
+                             volatile int* extracted_out, char* err, size_t errcap);
