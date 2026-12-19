@@ -7569,21 +7569,27 @@ static void* diag_loop_thread(void* arg) {
 /* ---- Switch keys & firmware (ported from OdobGames/switch-store, f492a8f, GPL-3.0-or-later) ----
    NO download URLs are bundled here. All input variables default to empty strings ("").
    You can supply URLs in any of three ways (later overrides earlier):
-     1. Fill KEY_SRC_PROD / KEY_SRC_TITLE / FW_SRC_URL / FW_DEFAULT_VER below (or via -D flags).
+     1. Fill KEY_SRC_PROD / KEY_SRC_TITLE / KEY_SRC_ZIP / FW_SRC_URL / FW_DEFAULT_VER below (or via -D flags).
      2. Add lines to /data/switchstore/keys.conf:
           prod.keys <url>
           title.keys <url>
+          keys.zip <url>
           firmware <url>
           firmware_ver <ver>
      3. Pass parameters directly to keys_fetch_async() / firmware_fetch_async()
-        or in JSON to POST /api/keys/fetch ({prodUrl, titleUrl, force}) and
-        POST /api/firmware/fetch ({url, version}). */
+        or in JSON to POST /api/keys/fetch ({prodUrl, titleUrl, zipUrl, force}) and
+        POST /api/firmware/fetch ({url, version}).
+   If any keys URL downloads a .zip/archive, prod.keys and title.keys are extracted
+   recursively from it before applying anti-downgrade / merge and EGL_USER_KEYS sync. */
 
 #ifndef KEY_SRC_PROD
 #define KEY_SRC_PROD ""
 #endif
 #ifndef KEY_SRC_TITLE
 #define KEY_SRC_TITLE ""
+#endif
+#ifndef KEY_SRC_ZIP
+#define KEY_SRC_ZIP ""
 #endif
 #ifndef FW_SRC_URL
 #define FW_SRC_URL ""
@@ -7602,6 +7608,7 @@ static void* diag_loop_thread(void* arg) {
 typedef struct {
     char prod_keys[1024];
     char title_keys[1024];
+    char keys_zip[1024];
     char firmware[1024];
     char firmware_ver[40];
 } keys_fw_urls_t;
@@ -7648,12 +7655,13 @@ static void trim_ws(char* s) {
         s[--n] = 0;
 }
 
-static void resolve_keys_fw_urls(const char* prod_in, const char* title_in, const char* fw_in,
-                                 const char* ver_in, keys_fw_urls_t* u) {
+static void resolve_keys_fw_urls(const char* prod_in, const char* title_in, const char* zip_in,
+                                 const char* fw_in, const char* ver_in, keys_fw_urls_t* u) {
     memset(u, 0, sizeof *u);
     /* 1. Compile-time macros (empty by default). */
     if (url_is_http(KEY_SRC_PROD)) snprintf(u->prod_keys, sizeof u->prod_keys, "%s", KEY_SRC_PROD);
     if (url_is_http(KEY_SRC_TITLE)) snprintf(u->title_keys, sizeof u->title_keys, "%s", KEY_SRC_TITLE);
+    if (url_is_http(KEY_SRC_ZIP)) snprintf(u->keys_zip, sizeof u->keys_zip, "%s", KEY_SRC_ZIP);
     if (url_is_http(FW_SRC_URL)) snprintf(u->firmware, sizeof u->firmware, "%s", FW_SRC_URL);
     if (FW_DEFAULT_VER[0]) snprintf(u->firmware_ver, sizeof u->firmware_ver, "%s", FW_DEFAULT_VER);
 
@@ -7669,6 +7677,8 @@ static void resolve_keys_fw_urls(const char* prod_in, const char* title_in, cons
                     snprintf(u->prod_keys, sizeof u->prod_keys, "%s", val);
                 else if (!strcmp(name, "title.keys") && url_is_http(val))
                     snprintf(u->title_keys, sizeof u->title_keys, "%s", val);
+                else if (!strcmp(name, "keys.zip") && url_is_http(val))
+                    snprintf(u->keys_zip, sizeof u->keys_zip, "%s", val);
                 else if (!strcmp(name, "firmware") && url_is_http(val))
                     snprintf(u->firmware, sizeof u->firmware, "%s", val);
                 else if (!strcmp(name, "firmware_ver"))
@@ -7683,6 +7693,8 @@ static void resolve_keys_fw_urls(const char* prod_in, const char* title_in, cons
         snprintf(u->prod_keys, sizeof u->prod_keys, "%s", prod_in);
     if (title_in && title_in[0] && url_is_http(title_in))
         snprintf(u->title_keys, sizeof u->title_keys, "%s", title_in);
+    if (zip_in && zip_in[0] && url_is_http(zip_in))
+        snprintf(u->keys_zip, sizeof u->keys_zip, "%s", zip_in);
     if (fw_in && fw_in[0] && url_is_http(fw_in))
         snprintf(u->firmware, sizeof u->firmware, "%s", fw_in);
     if (ver_in && ver_in[0])
@@ -7883,10 +7895,10 @@ static void keys_set_state(const char* st, const char* msg) {
 
 static void keys_status_json(cJSON* o) {
     keys_fw_urls_t u;
-    resolve_keys_fw_urls(NULL, NULL, NULL, NULL, &u);
+    resolve_keys_fw_urls(NULL, NULL, NULL, NULL, NULL, &u);
     keys_inv_t inv;
     load_keys_inventory(&inv);
-    int cfg = (u.prod_keys[0] != 0 || u.title_keys[0] != 0);
+    int cfg = (u.prod_keys[0] != 0 || u.title_keys[0] != 0 || u.keys_zip[0] != 0);
     cJSON_AddBoolToObject(o, "prod", inv.prod_ok);
     cJSON_AddBoolToObject(o, "title", inv.title_ok);
     cJSON_AddBoolToObject(o, "hasHeaderKey", inv.has_header_key);
@@ -7904,12 +7916,29 @@ static void keys_status_json(cJSON* o) {
     free_keys_inventory(&inv);
 }
 
+static int keys_file_is_archive(const char* path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    unsigned char b[264];
+    ssize_t n = read(fd, b, sizeof b);
+    close(fd);
+    if (n >= 4 && b[0] == 'P' && b[1] == 'K' &&
+        (b[2] == 3 || b[2] == 5 || b[2] == 7) && (b[3] == 4 || b[3] == 6 || b[3] == 8)) return 1;
+    if (n >= 6 && !memcmp(b, "7z\xBC\xAF\x27\x1C", 6)) return 1;
+    if (n >= 4 && !memcmp(b, "Rar!", 4)) return 1;
+    if (n >= 2 && b[0] == 0x1F && b[1] == 0x8B) return 1;
+    if (n >= 6 && !memcmp(b, "\xFD\x37\x7A\x58\x5A\x00", 6)) return 1;
+    if (n >= 4 && !memcmp(b, "\x28\xB5\x2F\xFD", 4)) return 1;
+    if (n >= 262 && !memcmp(b + 257, "ustar", 5)) return 1;
+    return 0;
+}
+
 static int fetch_keys_file(const char* url, const char* dest) {
     if (!url || !*url) return -1;
     char* buf = NULL;
     size_t len = 0;
     long st = 0;
-    if (curl_get_mem(url, &buf, &len, &st, 60, 4 * 1024 * 1024) != 0 || st != 200 || !buf || len < 64) {
+    if (curl_get_mem(url, &buf, &len, &st, 60, 16 * 1024 * 1024) != 0 || st != 200 || !buf || len < 64) {
         free(buf);
         return -1;
     }
@@ -7921,9 +7950,63 @@ static int fetch_keys_file(const char* url, const char* dest) {
     return w == len ? 0 : -1;
 }
 
+static int install_prod_keys_tmp(const char* tmp_path, int* kept_newer) {
+    keys_inv_t cur_inv, new_inv;
+    memset(&cur_inv, 0, sizeof cur_inv); cur_inv.max_master_key = -1;
+    memset(&new_inv, 0, sizeof new_inv); new_inv.max_master_key = -1;
+    parse_prod_keys_file(EGL_KEYS "/prod.keys", &cur_inv);
+    parse_prod_keys_file(tmp_path, &new_inv);
+    int rc = 0;
+    if (!new_inv.has_header_key) {
+        rc = -1;
+        unlink(tmp_path);
+    } else if (!cur_inv.prod_ok || !cur_inv.has_header_key ||
+               new_inv.max_master_key >= cur_inv.max_master_key) {
+        if (rename(tmp_path, EGL_KEYS "/prod.keys") != 0) {
+            rc = -1;
+            unlink(tmp_path);
+        }
+    } else {
+        /* Existing manual prod.keys covers newer master keys: keep it. */
+        if (kept_newer) *kept_newer = 1;
+        unlink(tmp_path);
+    }
+    free_keys_inventory(&cur_inv);
+    free_keys_inventory(&new_inv);
+    return rc;
+}
+
+static int install_title_keys_tmp(const char* tmp_path) {
+    merge_title_keys_files(EGL_KEYS "/title.keys", tmp_path, EGL_KEYS "/title.keys");
+    unlink(tmp_path);
+    return 0;
+}
+
+static int install_keys_from_archive(const char* archive_path, int want_prod, int want_title,
+                                     int* okp, int* okt, int* got_prod_out, int* got_title_out,
+                                     int* kept_newer_prod) {
+    int got_p = 0, got_t = 0;
+    char err[200] = {0};
+    int rc = extract_keys_archive(archive_path,
+                                  want_prod ? EGL_KEYS "/prod.keys.tmp" : NULL,
+                                  want_title ? EGL_KEYS "/title.keys.tmp" : NULL,
+                                  &got_p, &got_t, err, sizeof err);
+    unlink(archive_path);
+    if (got_prod_out) *got_prod_out = got_p;
+    if (got_title_out) *got_title_out = got_t;
+    if (rc != 0) {
+        slog("keys: archive extract failed (%s)", err[0] ? err : "no keys found");
+        return -1;
+    }
+    if (got_p && okp) *okp = install_prod_keys_tmp(EGL_KEYS "/prod.keys.tmp", kept_newer_prod);
+    if (got_t && okt) *okt = install_title_keys_tmp(EGL_KEYS "/title.keys.tmp");
+    return (got_p || got_t) ? 0 : -1;
+}
+
 typedef struct {
     char prod_url[1024];
     char title_url[1024];
+    char zip_url[1024];
     int force;
 } keys_fetch_req_t;
 
@@ -7935,44 +8018,79 @@ static void* fetch_keys_thread(void* arg) {
 
     int okp = 1, okt = 1; /* 1 = skipped, 0 = updated, -1 = failed */
     int kept_newer_prod = 0;
+    int want_prod = (req->force || !file_exists_min(EGL_KEYS "/prod.keys", 32));
+    int want_title = (req->force || !file_exists_min(EGL_KEYS "/title.keys", 32));
+    int got_prod_from_zip = 0, got_title_from_zip = 0;
+    const char* arc_tmp = EGL_KEYS "/keys.archive.tmp";
 
-    if (req->prod_url[0]) {
-        if (req->force || !file_exists_min(EGL_KEYS "/prod.keys", 32)) {
-            keys_set_state("downloading", "Downloading prod.keys...");
-            okp = fetch_keys_file(req->prod_url, EGL_KEYS "/prod.keys.tmp");
-            if (okp == 0) {
-                keys_inv_t cur_inv, new_inv;
-                memset(&cur_inv, 0, sizeof cur_inv); cur_inv.max_master_key = -1;
-                memset(&new_inv, 0, sizeof new_inv); new_inv.max_master_key = -1;
-                parse_prod_keys_file(EGL_KEYS "/prod.keys", &cur_inv);
-                parse_prod_keys_file(EGL_KEYS "/prod.keys.tmp", &new_inv);
-                if (!new_inv.has_header_key) {
-                    okp = -1;
-                    unlink(EGL_KEYS "/prod.keys.tmp");
-                } else if (!cur_inv.prod_ok || !cur_inv.has_header_key ||
-                           new_inv.max_master_key >= cur_inv.max_master_key) {
-                    if (rename(EGL_KEYS "/prod.keys.tmp", EGL_KEYS "/prod.keys") != 0) {
+    if (req->zip_url[0] && (want_prod || want_title)) {
+        keys_set_state("downloading", "Downloading keys archive...");
+        if (fetch_keys_file(req->zip_url, arc_tmp) == 0 && keys_file_is_archive(arc_tmp)) {
+            keys_set_state("extracting", "Extracting keys from archive...");
+            if (install_keys_from_archive(arc_tmp, want_prod, want_title,
+                                          &okp, &okt, &got_prod_from_zip, &got_title_from_zip,
+                                          &kept_newer_prod) != 0) {
+                if (want_prod) okp = -1;
+                if (want_title) okt = -1;
+            }
+        } else {
+            unlink(arc_tmp);
+            if (want_prod) okp = -1;
+            if (want_title) okt = -1;
+        }
+    }
+
+    if (req->prod_url[0] && want_prod && !got_prod_from_zip) {
+        keys_set_state("downloading", "Downloading prod.keys...");
+        okp = fetch_keys_file(req->prod_url, EGL_KEYS "/prod.keys.tmp");
+        if (okp == 0) {
+            if (keys_file_is_archive(EGL_KEYS "/prod.keys.tmp")) {
+                keys_set_state("extracting", "Extracting keys from archive...");
+                if (rename(EGL_KEYS "/prod.keys.tmp", arc_tmp) == 0) {
+                    int extract_t = want_title && !got_title_from_zip &&
+                                    (!req->title_url[0] || !strcmp(req->title_url, req->prod_url));
+                    int gp = 0, gt = 0;
+                    if (install_keys_from_archive(arc_tmp, 1, extract_t,
+                                                  &okp, &okt, &gp, &gt, &kept_newer_prod) == 0) {
+                        if (gp) got_prod_from_zip = 1;
+                        else okp = -1;
+                        if (gt) got_title_from_zip = 1;
+                    } else {
                         okp = -1;
-                        unlink(EGL_KEYS "/prod.keys.tmp");
                     }
                 } else {
-                    /* Existing manual prod.keys covers newer master keys: keep it. */
-                    kept_newer_prod = 1;
                     unlink(EGL_KEYS "/prod.keys.tmp");
+                    okp = -1;
                 }
-                free_keys_inventory(&cur_inv);
-                free_keys_inventory(&new_inv);
+            } else {
+                okp = install_prod_keys_tmp(EGL_KEYS "/prod.keys.tmp", &kept_newer_prod);
             }
         }
     }
 
-    if (req->title_url[0]) {
-        if (req->force || !file_exists_min(EGL_KEYS "/title.keys", 32)) {
-            keys_set_state("downloading", "Downloading title.keys...");
-            okt = fetch_keys_file(req->title_url, EGL_KEYS "/title.keys.tmp");
-            if (okt == 0) {
-                merge_title_keys_files(EGL_KEYS "/title.keys", EGL_KEYS "/title.keys.tmp", EGL_KEYS "/title.keys");
-                unlink(EGL_KEYS "/title.keys.tmp");
+    if (req->title_url[0] && want_title && !got_title_from_zip) {
+        keys_set_state("downloading", "Downloading title.keys...");
+        okt = fetch_keys_file(req->title_url, EGL_KEYS "/title.keys.tmp");
+        if (okt == 0) {
+            if (keys_file_is_archive(EGL_KEYS "/title.keys.tmp")) {
+                keys_set_state("extracting", "Extracting keys from archive...");
+                if (rename(EGL_KEYS "/title.keys.tmp", arc_tmp) == 0) {
+                    int extract_p = want_prod && !req->prod_url[0] && !got_prod_from_zip;
+                    int gp = 0, gt = 0;
+                    if (install_keys_from_archive(arc_tmp, extract_p, 1,
+                                                  &okp, &okt, &gp, &gt, &kept_newer_prod) == 0) {
+                        if (gt) got_title_from_zip = 1;
+                        else okt = -1;
+                        if (gp) got_prod_from_zip = 1;
+                    } else {
+                        okt = -1;
+                    }
+                } else {
+                    unlink(EGL_KEYS "/title.keys.tmp");
+                    okt = -1;
+                }
+            } else {
+                okt = install_title_keys_tmp(EGL_KEYS "/title.keys.tmp");
             }
         }
     }
@@ -8020,17 +8138,18 @@ static void* fetch_keys_thread(void* arg) {
     return NULL;
 }
 
-static int keys_fetch_async(const char* prod_url_in, const char* title_url_in, int force,
-                            char* err, size_t errcap) {
+static int keys_fetch_async(const char* prod_url_in, const char* title_url_in, const char* zip_url_in,
+                            int force, char* err, size_t errcap) {
     keys_fw_urls_t u;
-    resolve_keys_fw_urls(prod_url_in, title_url_in, NULL, NULL, &u);
-    if (!u.prod_keys[0] && !u.title_keys[0]) {
+    resolve_keys_fw_urls(prod_url_in, title_url_in, zip_url_in, NULL, NULL, &u);
+    if (!u.prod_keys[0] && !u.title_keys[0] && !u.keys_zip[0]) {
         if (err && errcap)
-            snprintf(err, errcap, "Set prod.keys / title.keys in %s/keys.conf", DATA_ROOT);
+            snprintf(err, errcap, "Set prod.keys / title.keys / keys.zip in %s/keys.conf", DATA_ROOT);
         return -1;
     }
-    int need_prod = u.prod_keys[0] && (force || !file_exists_min(EGL_KEYS "/prod.keys", 32));
-    int need_title = u.title_keys[0] && (force || !file_exists_min(EGL_KEYS "/title.keys", 32));
+    int need_prod = (u.prod_keys[0] || u.keys_zip[0]) && (force || !file_exists_min(EGL_KEYS "/prod.keys", 32));
+    int need_title = (u.title_keys[0] || u.keys_zip[0] || (u.prod_keys[0] && ends_ci(u.prod_keys, ".zip"))) &&
+                     (force || !file_exists_min(EGL_KEYS "/title.keys", 32));
     if (!need_prod && !need_title) {
         keys_set_state("done", "Keys already present");
         return 0;
@@ -8055,6 +8174,7 @@ static int keys_fetch_async(const char* prod_url_in, const char* title_url_in, i
     }
     snprintf(req->prod_url, sizeof req->prod_url, "%s", u.prod_keys);
     snprintf(req->title_url, sizeof req->title_url, "%s", u.title_keys);
+    snprintf(req->zip_url, sizeof req->zip_url, "%s", u.keys_zip);
     req->force = force;
     pthread_t th;
     if (pthread_create(&th, NULL, fetch_keys_thread, req) != 0) {
@@ -8071,12 +8191,13 @@ static int keys_fetch_async(const char* prod_url_in, const char* title_url_in, i
 
 static void keys_boot_check(void) {
     keys_fw_urls_t u;
-    resolve_keys_fw_urls(NULL, NULL, NULL, NULL, &u);
-    int missing_prod = !file_exists_min(EGL_KEYS "/prod.keys", 32) && u.prod_keys[0];
-    int missing_title = !file_exists_min(EGL_KEYS "/title.keys", 32) && u.title_keys[0];
+    resolve_keys_fw_urls(NULL, NULL, NULL, NULL, NULL, &u);
+    int missing_prod = !file_exists_min(EGL_KEYS "/prod.keys", 32) && (u.prod_keys[0] || u.keys_zip[0]);
+    int missing_title = !file_exists_min(EGL_KEYS "/title.keys", 32) &&
+                        (u.title_keys[0] || u.keys_zip[0] || (u.prod_keys[0] && ends_ci(u.prod_keys, ".zip")));
     if (!missing_prod && !missing_title) return;
     char err[200] = {0};
-    if (keys_fetch_async(NULL, NULL, 0, err, sizeof err) > 0)
+    if (keys_fetch_async(NULL, NULL, NULL, 0, err, sizeof err) > 0)
         slog("keys: missing key file(s) - downloading from configured source");
 }
 
@@ -8114,7 +8235,7 @@ static void fw_set_state(const char* st, const char* msg) {
 
 static void fw_status_json(cJSON* o) {
     keys_fw_urls_t u;
-    resolve_keys_fw_urls(NULL, NULL, NULL, NULL, &u);
+    resolve_keys_fw_urls(NULL, NULL, NULL, NULL, NULL, &u);
     int ncas = count_firmware_ncas();
     char ver[40] = {0};
     read_fw_version(ver, sizeof ver);
@@ -8308,7 +8429,7 @@ done:
 
 static int firmware_fetch_async(const char* fw_url_in, const char* fw_ver_in, char* err, size_t errcap) {
     keys_fw_urls_t u;
-    resolve_keys_fw_urls(NULL, NULL, fw_url_in, fw_ver_in, &u);
+    resolve_keys_fw_urls(NULL, NULL, NULL, fw_url_in, fw_ver_in, &u);
     if (!u.firmware[0]) {
         if (err && errcap)
             snprintf(err, errcap, "Set firmware in %s/keys.conf", DATA_ROOT);
@@ -9113,7 +9234,7 @@ static void handle_api(int fd, const char* method, const char* path, const char*
     }
     if (!strcmp(path, "/api/keys/fetch") && !strcmp(method, "POST")) {
         int force = 1;
-        char prod_url[1024] = {0}, title_url[1024] = {0};
+        char prod_url[1024] = {0}, title_url[1024] = {0}, zip_url[1024] = {0};
         if (body && bodylen) {
             cJSON* root = cJSON_ParseWithLength(body, bodylen);
             if (root) {
@@ -9121,14 +9242,16 @@ static void handle_api(int fd, const char* method, const char* path, const char*
                 if (cJSON_IsBool(fv)) force = cJSON_IsTrue(fv);
                 const char* pu = js(root, "prodUrl");
                 const char* tu = js(root, "titleUrl");
+                const char* zu = js(root, "zipUrl");
                 if (pu && *pu) snprintf(prod_url, sizeof prod_url, "%s", pu);
                 if (tu && *tu) snprintf(title_url, sizeof title_url, "%s", tu);
+                if (zu && *zu) snprintf(zip_url, sizeof zip_url, "%s", zu);
                 cJSON_Delete(root);
             }
         }
         char err[200] = {0};
         int rc = keys_fetch_async(prod_url[0] ? prod_url : NULL, title_url[0] ? title_url : NULL,
-                                  force, err, sizeof err);
+                                  zip_url[0] ? zip_url : NULL, force, err, sizeof err);
         cJSON* o = cJSON_CreateObject();
         cJSON_AddBoolToObject(o, "ok", rc >= 0);
         cJSON_AddBoolToObject(o, "started", rc > 0);

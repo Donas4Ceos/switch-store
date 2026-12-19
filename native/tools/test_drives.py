@@ -587,6 +587,62 @@ for _ in range(100):
 check("startup fetches missing title.keys and keeps existing prod.keys",
       kp.read_bytes() == CUSTOM_PROD and kt.exists() and kt.read_bytes() == TITLE_BODY, ks)
 
+# Recursive keys ZIP extraction (zipUrl, prodUrl as ZIP, and keys.zip on startup)
+PROD_13 = b"header_key = " + b"aa" * 32 + b"\nmaster_key_13 = " + b"13" * 16 + b"\n"
+PROD_04 = b"header_key = " + b"aa" * 32 + b"\nmaster_key_04 = " + b"04" * 16 + b"\n"
+TITLE_4 = b"04000000000000000000000000000000 = " + b"f4" * 16 + b"\n"
+TITLE_5 = b"05000000000000000000000000000000 = " + b"f5" * 16 + b"\n"
+
+kz1 = io.BytesIO()
+with zipfile.ZipFile(kz1, "w") as zf:
+    zf.writestr("__MACOSX/._prod.keys", b"JUNK" * 32)
+    zf.writestr("Pack/readme.txt", b"ignored")
+    zf.writestr("Pack/Sub/v19/prod.keys", PROD_13)
+    zf.writestr("Other/Deep/TITLE.KEYS", TITLE_4)
+FILES["/keys_bundle.zip"] = kz1.getvalue()
+
+c_k, r_k = api("/api/keys/fetch", {"force": True, "zipUrl": "http://127.0.0.1:8099/keys_bundle.zip"})
+check("keys/fetch accepts zipUrl parameter", c_k == 200 and r_k.get("started") is True, (c_k, r_k))
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    if not ks.get("fetching") and ks["state"] in ("done", "error"): break
+    time.sleep(0.05)
+kdir = DATA / "egl/keys"
+leftovers = [p.name for p in kdir.iterdir() if p.name.endswith((".tmp", ".part"))]
+check("keys zip extracted recursively, merged, synced and cleaned",
+      ks["state"] == "done" and kp.read_bytes() == PROD_13
+      and TITLE_BODY.strip() in kt.read_bytes() and TITLE_4.strip() in kt.read_bytes()
+      and ukp.read_bytes() == PROD_13 and ukt.read_bytes() == kt.read_bytes()
+      and not leftovers, (ks, leftovers))
+
+# Single ZIP URL passed directly via prodUrl (anti-downgrade preserved)
+kconf.write_text("")
+kz2 = io.BytesIO()
+with zipfile.ZipFile(kz2, "w") as zf:
+    zf.writestr("nested/prod.keys", PROD_04)
+    zf.writestr("nested/title.keys", TITLE_5)
+FILES["/keys_single.zip"] = kz2.getvalue()
+c_k, r_k = api("/api/keys/fetch", {"force": True, "prodUrl": "http://127.0.0.1:8099/keys_single.zip"})
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    if not ks.get("fetching") and ks["state"] in ("done", "error"): break
+    time.sleep(0.05)
+check("prodUrl as ZIP extracts title.keys and keeps newer prod.keys",
+      c_k == 200 and ks["state"] == "done" and kp.read_bytes() == PROD_13 and TITLE_5.strip() in kt.read_bytes(), ks)
+
+# keys.zip in keys.conf on startup: keeps existing prod.keys, extracts only missing title.keys
+svc.terminate(); svc.wait()
+kconf.write_text("keys.zip http://127.0.0.1:8099/keys_bundle.zip\n")
+kp.write_bytes(CUSTOM_PROD)
+kt.unlink()
+svc = start()
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    if kt.exists() and not ks.get("fetching") and ks["state"] in ("done", "error"): break
+    time.sleep(0.05)
+check("startup keys.zip extracts missing title.keys and keeps existing prod.keys",
+      kp.read_bytes() == CUSTOM_PROD and kt.exists() and TITLE_4.strip() in kt.read_bytes(), ks)
+
 svc.terminate(); svc.wait()
 asan = (B / "asan.log").read_text()
 check("no memory errors", "ERROR: AddressSanitizer" not in asan and "runtime error" not in asan, asan[:1500])

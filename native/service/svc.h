@@ -101,3 +101,10 @@ int nsz_to_nsp(const char* in_path, const char* out_path, volatile int* cancel, 
    <id>.nca and <id>.nca/00 layouts). Returns extracted NCA count or -1. */
 int extract_firmware_archive(const char* archive_path, const char* dest_dir,
                              volatile int* extracted_out, char* err, size_t errcap);
+
+/* Search an archive recursively for prod.keys and title.keys (case-insensitive
+   basename, skipping __MACOSX/ and dotfiles) and extract them to prod_out /
+   title_out (when non-NULL). Sets *got_prod / *got_title to 1 when found.
+   Returns 0 if at least one requested key was extracted, -1 otherwise. */
+int extract_keys_archive(const char* archive_path, const char* prod_out, const char* title_out,
+                         int* got_prod, int* got_title, char* err, size_t errcap);
