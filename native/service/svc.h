@@ -54,9 +54,6 @@
 #ifndef EGL_FW
 #define EGL_FW EGL_ROOT "/firmware"
 #endif
-#ifndef SETUP_URLS_FILE
-#define SETUP_URLS_FILE DATA_ROOT "/setup-urls.txt"
-#endif
 
 void slog(const char* fmt, ...);
 void mkdir_p(const char* path);

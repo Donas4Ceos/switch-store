@@ -478,15 +478,12 @@ check("default survives a restart", api("/api/drives")[1]["default"] == "usb0")
 check("library returns wpId for catalogued game",
       any(x["name"] == "one.nsp" and x.get("wpId") == 1 for x in api("/api/library")[1]["files"]))
 
-# Config-driven Keys & Firmware (zero hardcoded URLs)
-cfg = DATA / "switchstore/setup-urls.txt"
-active_cfg = [l for l in cfg.read_text().splitlines() if l.strip() and not l.strip().startswith("#")] if cfg.exists() else ["missing"]
-check("setup-urls.txt template created with no active URLs",
-      cfg.exists() and not active_cfg, cfg.read_text() if cfg.exists() else "missing")
+# Keys & Firmware (OdobGames original functions + keys.conf, zero hardcoded URLs)
+check("setup-urls.txt is no longer created", not (DATA / "switchstore/setup-urls.txt").exists())
 c_k, r_k = api("/api/keys/fetch", {})
 c_f, r_f = api("/api/firmware/fetch", {})
-check("keys/fetch refuses when unconfigured", c_k == 409 and "setup-urls.txt" in r_k.get("error", ""), (c_k, r_k))
-check("firmware/fetch refuses when unconfigured", c_f == 409 and "setup-urls.txt" in r_f.get("error", ""), (c_f, r_f))
+check("keys/fetch refuses when unconfigured", c_k == 409 and "keys.conf" in r_k.get("error", ""), (c_k, r_k))
+check("firmware/fetch refuses when unconfigured", c_f == 409 and "keys.conf" in r_f.get("error", ""), (c_f, r_f))
 
 PROD_BODY = b"header_key = " + b"aa" * 32 + b"\n"
 TITLE_BODY = b"01000000000000000000000000000000 = " + b"bb" * 16 + b"\n"
@@ -498,11 +495,12 @@ with zipfile.ZipFile(fz, "w") as zf:
     zf.writestr("bbbb.nca/00", b"NCA2" + b"\x02" * 100)
     zf.writestr("readme.txt", b"ignored")
 FILES["/my_fw.zip"] = fz.getvalue()
-cfg.write_text(
-    "prod_keys=http://127.0.0.1:8099/my_prod.keys\n"
-    "title_keys=http://127.0.0.1:8099/my_title.keys\n"
-    "firmware=http://127.0.0.1:8099/my_fw.zip\n"
-    "firmware_ver=19.0.1\n"
+kconf = DATA / "switchstore/keys.conf"
+kconf.write_text(
+    "prod.keys http://127.0.0.1:8099/my_prod.keys\n"
+    "title.keys http://127.0.0.1:8099/my_title.keys\n"
+    "firmware http://127.0.0.1:8099/my_fw.zip\n"
+    "firmware_ver 19.0.1\n"
 )
 c_k, r_k = api("/api/keys/fetch", {})
 check("keys/fetch accepted when configured", c_k == 200 and r_k.get("started") is True, (c_k, r_k))
@@ -540,10 +538,8 @@ check("keys/fetch keeps newer prod.keys (anti-downgrade)",
 check("keys/fetch merges title.keys without losing existing entries",
       TITLE_BODY.strip() in merged_tk and TITLE_BODY_2.strip() in merged_tk and ks.get("titleKeyCount") == 2, (merged_tk, ks))
 
-# keys.conf format ("<name> <url>") overrides setup-urls.txt when missing
+# keys.conf format ("<name> <url>")
 kp.write_bytes(PROD_BODY)
-cfg.write_text("# disabled\n")
-kconf = DATA / "switchstore/keys.conf"
 FILES["/title_3.keys"] = b"03000000000000000000000000000000 = " + b"ee" * 16 + b"\n"
 kconf.write_text("title.keys http://127.0.0.1:8099/title_3.keys\n")
 c_k, r_k = api("/api/keys/fetch", {"force": True})
@@ -553,12 +549,11 @@ for _ in range(100):
     time.sleep(0.05)
 check("keys.conf format merges title.keys entry",
       c_k == 200 and ks["state"] == "done" and ks.get("titleKeyCount") == 3, (c_k, ks))
-kconf.unlink()
-cfg.write_text(
-    "prod_keys=http://127.0.0.1:8099/my_prod.keys\n"
-    "title_keys=http://127.0.0.1:8099/my_title.keys\n"
-    "firmware=http://127.0.0.1:8099/my_fw.zip\n"
-    "firmware_ver=19.0.1\n"
+kconf.write_text(
+    "prod.keys http://127.0.0.1:8099/my_prod.keys\n"
+    "title.keys http://127.0.0.1:8099/my_title.keys\n"
+    "firmware http://127.0.0.1:8099/my_fw.zip\n"
+    "firmware_ver 19.0.1\n"
 )
 
 fwdir = DATA / "egl/firmware"

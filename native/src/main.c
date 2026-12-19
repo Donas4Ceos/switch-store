@@ -2490,7 +2490,7 @@ static void consume_job(job_t* j) {
             snprintf(app.lib_note, sizeof app.lib_note, "%s", is_fw ? "Firmware download started" : "Keys download started");
             app.lib_note_err = 0;
         } else {
-            snprintf(app.lib_note, sizeof app.lib_note, "%s", j->err[0] ? j->err : "Set URLs in /data/switchstore/setup-urls.txt");
+            snprintf(app.lib_note, sizeof app.lib_note, "%s", j->err[0] ? j->err : "Set URLs in /data/switchstore/keys.conf");
             app.lib_note_err = 1;
         }
         app.lib_note_ms = SDL_GetTicks();
@@ -4039,7 +4039,7 @@ static void draw_library(void) {
         snprintf(line, sizeof line, "%d file%s  ·  %s", n, n == 1 ? "" : "s", tb);
         ui_text_right(F_SM, 1820, trow, line, C_TEXT3);
     } else {
-        ui_text_right(F_SM, 1820, trow, "/data/switchstore/setup-urls.txt", C_TEXT3);
+        ui_text_right(F_SM, 1820, trow, "/data/switchstore/keys.conf", C_TEXT3);
     }
 
     /* list panel */
@@ -4100,10 +4100,10 @@ static void draw_library(void) {
         ui_round_rect_outline(rx, ny, rw, 170, 16, 1, C_LINE);
         ui_text(F_TINY, rx + 28, ny + 22, "USER CONFIGURATION", C_RED2);
         ui_text_clip(F_SM, rx + 28, ny + 52, rw - 56,
-                     "No keys or firmware URLs are included in Action Man. Add your own URLs to /data/switchstore/setup-urls.txt:",
+                     "No keys or firmware URLs are included. Add URLs in KEY_SRC_* / FW_SRC_URL or /data/switchstore/keys.conf:",
                      C_TEXT2);
         ui_text_clip(F_SM, rx + 28, ny + 90, rw - 56,
-                     "prod_keys=https://...    title_keys=https://...    firmware=https://...    firmware_ver=19.0.1",
+                     "prod.keys <url>    title.keys <url>    firmware <url>    firmware_ver 19.0.1",
                      C_TEXT3);
         ui_text_clip(F_SM, rx + 28, ny + 124, rw - 56,
                      "Missing keys are also downloaded automatically on startup when their URL is configured. Existing keys are kept.",

@@ -7568,19 +7568,14 @@ static void* diag_loop_thread(void* arg) {
 
 /* ---- Switch keys & firmware (ported from OdobGames/switch-store, f492a8f, GPL-3.0-or-later) ----
    NO download URLs are bundled here. All input variables default to empty strings ("").
-   You can supply URLs in any of four ways (later overrides earlier):
+   You can supply URLs in any of three ways (later overrides earlier):
      1. Fill KEY_SRC_PROD / KEY_SRC_TITLE / FW_SRC_URL / FW_DEFAULT_VER below (or via -D flags).
      2. Add lines to /data/switchstore/keys.conf:
           prod.keys <url>
           title.keys <url>
           firmware <url>
           firmware_ver <ver>
-     3. Add lines to /data/switchstore/setup-urls.txt:
-          prod_keys=<url>
-          title_keys=<url>
-          firmware=<url>
-          firmware_ver=<ver>
-     4. Pass parameters directly to keys_fetch_async() / firmware_fetch_async()
+     3. Pass parameters directly to keys_fetch_async() / firmware_fetch_async()
         or in JSON to POST /api/keys/fetch ({prodUrl, titleUrl, force}) and
         POST /api/firmware/fetch ({url, version}). */
 
@@ -7609,7 +7604,7 @@ typedef struct {
     char title_keys[1024];
     char firmware[1024];
     char firmware_ver[40];
-} setup_urls_t;
+} keys_fw_urls_t;
 
 typedef struct {
     int prod_ok;
@@ -7644,22 +7639,6 @@ static int file_exists_min(const char* path, long long min_bytes) {
     return stat(path, &st) == 0 && S_ISREG(st.st_mode) && (long long)st.st_size >= min_bytes;
 }
 
-static void setup_urls_ensure_template(void) {
-    struct stat st;
-    if (stat(SETUP_URLS_FILE, &st) == 0) return;
-    mkdir_p(DATA_ROOT);
-    FILE* f = fopen(SETUP_URLS_FILE, "w");
-    if (!f) return;
-    fputs("# Optional user-supplied URLs for Keys & Firmware downloads.\n"
-          "# Remove the leading '#' and enter your own http:// or https:// URLs.\n"
-          "# Leave entries commented out or empty to disable.\n"
-          "# prod_keys=\n"
-          "# title_keys=\n"
-          "# firmware=\n"
-          "# firmware_ver=\n", f);
-    fclose(f);
-}
-
 static void trim_ws(char* s) {
     char* p = s;
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
@@ -7670,7 +7649,7 @@ static void trim_ws(char* s) {
 }
 
 static void resolve_keys_fw_urls(const char* prod_in, const char* title_in, const char* fw_in,
-                                 const char* ver_in, setup_urls_t* u) {
+                                 const char* ver_in, keys_fw_urls_t* u) {
     memset(u, 0, sizeof *u);
     /* 1. Compile-time macros (empty by default). */
     if (url_is_http(KEY_SRC_PROD)) snprintf(u->prod_keys, sizeof u->prod_keys, "%s", KEY_SRC_PROD);
@@ -7699,34 +7678,7 @@ static void resolve_keys_fw_urls(const char* prod_in, const char* title_in, cons
         fclose(cf);
     }
 
-    /* 3. /data/switchstore/setup-urls.txt format ("key=value"). */
-    FILE* sf = fopen(SETUP_URLS_FILE, "r");
-    if (sf) {
-        char line[1200];
-        while (fgets(line, sizeof line, sf)) {
-            trim_ws(line);
-            if (!line[0] || line[0] == '#') continue;
-            char* eq = strchr(line, '=');
-            if (!eq) continue;
-            *eq = 0;
-            char* key = line;
-            char* val = eq + 1;
-            trim_ws(key);
-            trim_ws(val);
-            if (!val[0]) continue;
-            if (!strcmp(key, "prod_keys") && url_is_http(val))
-                snprintf(u->prod_keys, sizeof u->prod_keys, "%s", val);
-            else if (!strcmp(key, "title_keys") && url_is_http(val))
-                snprintf(u->title_keys, sizeof u->title_keys, "%s", val);
-            else if (!strcmp(key, "firmware") && url_is_http(val))
-                snprintf(u->firmware, sizeof u->firmware, "%s", val);
-            else if (!strcmp(key, "firmware_ver"))
-                snprintf(u->firmware_ver, sizeof u->firmware_ver, "%s", val);
-        }
-        fclose(sf);
-    }
-
-    /* 4. Explicit function/API input parameters. */
+    /* 3. Explicit function/API input parameters. */
     if (prod_in && prod_in[0] && url_is_http(prod_in))
         snprintf(u->prod_keys, sizeof u->prod_keys, "%s", prod_in);
     if (title_in && title_in[0] && url_is_http(title_in))
@@ -7930,7 +7882,7 @@ static void keys_set_state(const char* st, const char* msg) {
 }
 
 static void keys_status_json(cJSON* o) {
-    setup_urls_t u;
+    keys_fw_urls_t u;
     resolve_keys_fw_urls(NULL, NULL, NULL, NULL, &u);
     keys_inv_t inv;
     load_keys_inventory(&inv);
@@ -7943,7 +7895,7 @@ static void keys_status_json(cJSON* o) {
     cJSON_AddNumberToObject(o, "prodSize", (double)inv.prod_size);
     cJSON_AddNumberToObject(o, "titleSize", (double)inv.title_size);
     cJSON_AddBoolToObject(o, "configured", cfg);
-    cJSON_AddStringToObject(o, "configPath", SETUP_URLS_FILE);
+    cJSON_AddStringToObject(o, "configPath", DATA_ROOT "/keys.conf");
     pthread_mutex_lock(&g_keys_lock);
     cJSON_AddBoolToObject(o, "fetching", g_keys_fetching);
     cJSON_AddStringToObject(o, "state", g_keys_state);
@@ -8070,11 +8022,11 @@ static void* fetch_keys_thread(void* arg) {
 
 static int keys_fetch_async(const char* prod_url_in, const char* title_url_in, int force,
                             char* err, size_t errcap) {
-    setup_urls_t u;
+    keys_fw_urls_t u;
     resolve_keys_fw_urls(prod_url_in, title_url_in, NULL, NULL, &u);
     if (!u.prod_keys[0] && !u.title_keys[0]) {
         if (err && errcap)
-            snprintf(err, errcap, "Set prod_keys= / title_keys= in %s (or keys.conf)", SETUP_URLS_FILE);
+            snprintf(err, errcap, "Set prod.keys / title.keys in %s/keys.conf", DATA_ROOT);
         return -1;
     }
     int need_prod = u.prod_keys[0] && (force || !file_exists_min(EGL_KEYS "/prod.keys", 32));
@@ -8118,7 +8070,7 @@ static int keys_fetch_async(const char* prod_url_in, const char* title_url_in, i
 }
 
 static void keys_boot_check(void) {
-    setup_urls_t u;
+    keys_fw_urls_t u;
     resolve_keys_fw_urls(NULL, NULL, NULL, NULL, &u);
     int missing_prod = !file_exists_min(EGL_KEYS "/prod.keys", 32) && u.prod_keys[0];
     int missing_title = !file_exists_min(EGL_KEYS "/title.keys", 32) && u.title_keys[0];
@@ -8161,7 +8113,7 @@ static void fw_set_state(const char* st, const char* msg) {
 }
 
 static void fw_status_json(cJSON* o) {
-    setup_urls_t u;
+    keys_fw_urls_t u;
     resolve_keys_fw_urls(NULL, NULL, NULL, NULL, &u);
     int ncas = count_firmware_ncas();
     char ver[40] = {0};
@@ -8170,7 +8122,7 @@ static void fw_status_json(cJSON* o) {
     cJSON_AddNumberToObject(o, "ncaCount", ncas);
     cJSON_AddStringToObject(o, "version", ver);
     cJSON_AddBoolToObject(o, "configured", u.firmware[0] != 0);
-    cJSON_AddStringToObject(o, "configPath", SETUP_URLS_FILE);
+    cJSON_AddStringToObject(o, "configPath", DATA_ROOT "/keys.conf");
     pthread_mutex_lock(&g_fw_lock);
     cJSON_AddBoolToObject(o, "fetching", g_fw_fetching);
     cJSON_AddStringToObject(o, "state", g_fw_state);
@@ -8355,11 +8307,11 @@ done:
 }
 
 static int firmware_fetch_async(const char* fw_url_in, const char* fw_ver_in, char* err, size_t errcap) {
-    setup_urls_t u;
+    keys_fw_urls_t u;
     resolve_keys_fw_urls(NULL, NULL, fw_url_in, fw_ver_in, &u);
     if (!u.firmware[0]) {
         if (err && errcap)
-            snprintf(err, errcap, "Set firmware= in %s (or keys.conf)", SETUP_URLS_FILE);
+            snprintf(err, errcap, "Set firmware in %s/keys.conf", DATA_ROOT);
         return -1;
     }
     pthread_mutex_lock(&g_fw_lock);
@@ -9326,7 +9278,6 @@ int switchd_main(void) {
     slog("switchd %s starting", SVC_VERSION);
     refresh_space();
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    setup_urls_ensure_template();
     keys_boot_check();
     load_catalog();
     load_library();
