@@ -5,7 +5,7 @@ actualizado: 2026-12-18
 
 # Antes de abrir un PR
 
-La rama `mods` es **personal** y no se envía nunca como PR. Un PR sale siempre de una rama nueva
+Las ramas `odob-ports` y `mods` son **personales** y no se envían nunca como PR. Un PR sale siempre de una rama nueva
 creada desde `main`, que es igual que el original.
 
 ## Qué no debe subirse

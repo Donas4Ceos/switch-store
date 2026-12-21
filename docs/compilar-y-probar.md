@@ -35,7 +35,7 @@ archivos a `.deps/dl/`; el script los extrae.
 ## Versión
 
 Subirla en tres sitios: `package.json`, `APP_VERSION` (`native/src/main.c`) y `SVC_VERSION`
-(`native/service/switchd.c`). En `mods`, las dos últimas llevan el sufijo `-mods.N`.
+(`native/service/switchd.c`). En `odob-ports`, las dos últimas llevan el sufijo `-mods.N`.
 **Subir N antes de cada copia a la consola:** con el mismo número, la app sigue usando el servicio anterior. Si app y servicio no coinciden, la app reinicia el servicio.
 `sync_param.py` actualiza `param.json` al compilar.
 

@@ -1,7 +1,8 @@
 # Action_Man
 
 Copia local de [DoctorXGR/switch-store](https://github.com/DoctorXGR/switch-store) para
-modificarla. Base: v2.9.19 (`d713ac2`). `main` queda igual que el original; los cambios van en `mods`.
+modificarla. Base: v2.9.19 (`d713ac2`). `main` queda igual que el original; los cambios van en `odob-ports`.
+`mods` es la versión personal anterior (`2.9.18-mods.9`), ya incluida en `odob-ports`; no se actualiza.
 
 Es una app de PS5 con jailbreak (`PPSA99422`) que muestra un catálogo, descarga archivos y los
 deja en las carpetas de EglantinePS5. Incluye un servidor opcional para PC.
@@ -30,7 +31,7 @@ deja en las carpetas de EglantinePS5. Incluye un servidor opcional para PC.
   que usan otros proyectos. Las dependencias van en `.deps/` de este repo.
 - **`switchd.c` se compila dos veces:** en `switchd.elf` y dentro de `eboot.bin` (`-DSWITCHD_INPROC`).
   Tras cambiarlo hay que ejecutar los dos scripts de compilación.
-- **PR:** `mods` es personal y nunca se envía. Antes de cualquier PR, seguir
+- **PR:** `odob-ports` y `mods` son personales y nunca se envían. Antes de cualquier PR, seguir
   `docs/antes-de-un-pr.md`. Todo cambio personal en el código lleva la marca `NO-PR`.
 - **Apagado en esta versión:** la autoactualización y el envío de registros a ntfy.sh.
   No reactivarlos al fusionar cambios del original.
