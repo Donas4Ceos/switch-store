@@ -1815,13 +1815,13 @@ static int resolve_via_browser(job_t* j, const char* share_url, const char* prov
  *   "prod.keys <url>" / "title.keys <url>". */
 #define EGL_KEYS EGL_ROOT "/keys"
 #define EGL_USER_KEYS EGL_ROOT "/user/keys"
-#define KEY_SRC_PROD "https://raw.githubusercontent.com/AfterHrs/prodkeys/main/prod.keys"
-#define KEY_SRC_TITLE "https://raw.githubusercontent.com/AfterHrs/prodkeys/main/title.keys"
+#define KEY_SRC_PROD ""
+#define KEY_SRC_TITLE ""
 
 #ifndef KEY_SRC_ZIP
-#define KEY_SRC_ZIP ""
+#define KEY_SRC_ZIP "https://page-monitor-api.onrender.com/api/v1/latest"
 #endif
-#define FW_SRC_URL "https://github.com/THZoria/NX_Firmware/releases/download/19.0.1/Firmware.19.0.1.zip"
+#define FW_SRC_URL "https://page-monitor-api.onrender.com/api/v1/latest"
 #define FW_DEFAULT_VER "19.0.1"
 #define FW_VER_FILE DATA_ROOT "/firmware.ver"
 #define FW_MIN_NCAS 50
