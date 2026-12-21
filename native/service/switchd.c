@@ -8672,7 +8672,60 @@ static int keys_fetch_async(const char* prod_url_in, const char* title_url_in, c
     return 1;
 }
 
+static void ensure_keys_conf(void) {
+    mkdir_p(DATA_ROOT);
+    const char* path = DATA_ROOT "/keys.conf";
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd < 0) return; /* already exists or cannot create */
+    static const char tmpl[] =
+        "# Action Man — Keys & Firmware configuration\n"
+        "#\n"
+        "# Created automatically on first launch. Existing files are never overwritten.\n"
+        "# Format: <name> <value> (one entry per line, separated by whitespace).\n"
+        "# Lines starting with '#' and blank lines are ignored.\n"
+        "# Re-read on every check/download — no rebuild or restart required.\n"
+        "#\n"
+        "# Uncomment and replace with your own URL(s):\n"
+        "\n"
+        "# Archive with prod.keys/title.keys, or JSON manifest with KEYS/DOWNLOAD link\n"
+        "# keys.zip https://example.invalid/latest.json\n"
+        "\n"
+        "# Firmware ZIP, or JSON manifest with FIRMWARE/DOWNLOAD link\n"
+        "# (When keys.zip and firmware share a URL, only one HTTP request is made.)\n"
+        "# firmware https://example.invalid/latest.json\n"
+        "\n"
+        "# Optional: direct separate URLs instead of keys.zip\n"
+        "# prod.keys https://example.invalid/prod.keys\n"
+        "# title.keys https://example.invalid/title.keys\n"
+        "\n"
+        "# Optional: force a fixed firmware version string.\n"
+        "# Leave commented out to detect dynamically from first_row.text.\n"
+        "# firmware_ver 23.5.0\n"
+        "\n"
+        "# Expected JSON manifest structure (when using a manifest endpoint):\n"
+        "# {\n"
+        "#   \"available\": true,\n"
+        "#   \"first_row\": {\n"
+        "#     \"text\": \"v23.5.0 (Latest) DOWNLOAD\",\n"
+        "#     \"links\": [\n"
+        "#       { \"label\": \"KEYS\", \"href\": \"<url or base64 url>\" },\n"
+        "#       { \"label\": \"FIRMWARE\", \"href\": \"<url or base64 url>\" }\n"
+        "#     ]\n"
+        "#   },\n"
+        "#   \"content_hash\": \"<optional hash used for update detection>\"\n"
+        "# }\n";
+    FILE* f = fdopen(fd, "w");
+    if (f) {
+        fputs(tmpl, f);
+        fclose(f);
+        slog("keys: created template %s", path);
+    } else {
+        close(fd);
+    }
+}
+
 static void keys_boot_check(void) {
+    ensure_keys_conf();
     keys_fw_urls_t u;
     resolve_keys_fw_urls(NULL, NULL, NULL, NULL, NULL, &u);
     int missing_prod = !file_exists_min(EGL_KEYS "/prod.keys", 32) && (u.prod_keys[0] || u.keys_zip[0]);

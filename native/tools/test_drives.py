@@ -480,6 +480,10 @@ check("library returns wpId for catalogued game",
 
 # Keys & Firmware (OdobGames original functions + keys.conf, zero hardcoded URLs)
 check("setup-urls.txt is no longer created", not (DATA / "switchstore/setup-urls.txt").exists())
+kconf = DATA / "switchstore/keys.conf"
+kconf_txt = kconf.read_text() if kconf.exists() else ""
+check("keys.conf template created automatically on first start",
+      kconf.exists() and "# keys.zip" in kconf_txt and "# firmware" in kconf_txt, kconf_txt[:200])
 c_k, r_k = api("/api/keys/fetch", {})
 c_f, r_f = api("/api/firmware/fetch", {})
 check("keys/fetch refuses when unconfigured", c_k == 409 and "keys.conf" in r_k.get("error", ""), (c_k, r_k))
@@ -579,7 +583,10 @@ svc.terminate(); svc.wait()
 CUSTOM_PROD = b"header_key = " + b"cc" * 32 + b"\n"
 kp.write_bytes(CUSTOM_PROD)
 kt.unlink()
+kconf_before = kconf.read_text()
 svc = start()
+check("restart does not overwrite existing keys.conf",
+      kconf.read_text() == kconf_before, kconf.read_text()[:200])
 for _ in range(100):
     ks = api("/api/keys")[1]
     if kt.exists() and ks["state"] in ("done", "error"): break
