@@ -482,8 +482,9 @@ check("library returns wpId for catalogued game",
 check("setup-urls.txt is no longer created", not (DATA / "switchstore/setup-urls.txt").exists())
 kconf = DATA / "switchstore/keys.conf"
 kconf_txt = kconf.read_text() if kconf.exists() else ""
-check("keys.conf template created automatically on first start",
-      kconf.exists() and "# keys.zip" in kconf_txt and "# firmware" in kconf_txt, kconf_txt[:200])
+check("keys.conf v1 template created automatically on first start",
+      kconf.exists() and kconf_txt.startswith("# Action Man — Keys & Firmware configuration (v1)")
+      and "# keys.zip" in kconf_txt and "# firmware" in kconf_txt, kconf_txt[:200])
 c_k, r_k = api("/api/keys/fetch", {})
 c_f, r_f = api("/api/firmware/fetch", {})
 check("keys/fetch refuses when unconfigured", c_k == 409 and "keys.conf" in r_k.get("error", ""), (c_k, r_k))
@@ -586,14 +587,22 @@ kt.unlink()
 kconf_before = kconf.read_text()
 svc = start()
 kconf_after = kconf.read_text()
-check("restart merges missing keys.conf options without touching existing lines",
-      kconf_after.startswith(kconf_before) and "# keys.zip " in kconf_after and kconf_after.count("firmware ") == 1,
+check("restart migrates legacy keys.conf cleanly to v1 format",
+      kconf_after.startswith("# Action Man — Keys & Firmware configuration (v1)")
+      and "\nprod.keys http://127.0.0.1:8099/my_prod.keys\n" in kconf_after
+      and "\ntitle.keys http://127.0.0.1:8099/my_title.keys\n" in kconf_after
+      and "\nfirmware http://127.0.0.1:8099/my_fw.zip\n" in kconf_after
+      and "\nfirmware_ver 19.0.1\n" in kconf_after
+      and "\n# keys.zip " in kconf_after
+      and not (DATA / "switchstore/keys.conf.tmp").exists(),
       kconf_after)
-# Second restart with all 5 keys present must be completely idempotent
+# Second restart with (v1) header must never rewrite manual edits/comments
+kconf_note = kconf_after + "# my custom note\n"
+kconf.write_text(kconf_note)
 svc.terminate(); svc.wait()
 svc = start()
-check("second restart leaves merged keys.conf unchanged (idempotent)",
-      kconf.read_text() == kconf_after, kconf.read_text())
+check("second restart leaves v1 keys.conf untouched (idempotent)",
+      kconf.read_text() == kconf_note, kconf.read_text())
 for _ in range(100):
     ks = api("/api/keys")[1]
     if kt.exists() and ks["state"] in ("done", "error"): break

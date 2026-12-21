@@ -8672,120 +8672,138 @@ static int keys_fetch_async(const char* prod_url_in, const char* title_url_in, c
     return 1;
 }
 
+#define KEYS_CONF_HEADER "# Action Man — Keys & Firmware configuration (v1)"
+
 static void ensure_keys_conf(void) {
     mkdir_p(DATA_ROOT);
     const char* path = DATA_ROOT "/keys.conf";
-    static const char tmpl[] =
-        "# Action Man — Keys & Firmware configuration\n"
+    const char* tmp = DATA_ROOT "/keys.conf.tmp";
+
+    keys_fw_urls_t u;
+    memset(&u, 0, sizeof u);
+    char custom[4096];
+    custom[0] = 0;
+    size_t custom_len = 0;
+    int existed = 0;
+
+    FILE* rf = fopen(path, "r");
+    if (rf) {
+        existed = 1;
+        char line[1200];
+        int first = 1;
+        while (fgets(line, sizeof line, rf)) {
+            if (first) {
+                first = 0;
+                if (!strncmp(line, KEYS_CONF_HEADER, strlen(KEYS_CONF_HEADER))) {
+                    fclose(rf);
+                    return; /* already on v1 format; leave manual edits untouched */
+                }
+            }
+            trim_ws(line);
+            if (!line[0] || line[0] == '#') continue;
+            char name[80], val[1024];
+            if (sscanf(line, "%79s %1023s", name, val) == 2) {
+                if (!strcmp(name, "keys.zip") && url_is_http(val)) {
+                    snprintf(u.keys_zip, sizeof u.keys_zip, "%s", val);
+                    continue;
+                }
+                if (!strcmp(name, "firmware") && url_is_http(val)) {
+                    snprintf(u.firmware, sizeof u.firmware, "%s", val);
+                    continue;
+                }
+                if (!strcmp(name, "prod.keys") && url_is_http(val)) {
+                    snprintf(u.prod_keys, sizeof u.prod_keys, "%s", val);
+                    continue;
+                }
+                if (!strcmp(name, "title.keys") && url_is_http(val)) {
+                    snprintf(u.title_keys, sizeof u.title_keys, "%s", val);
+                    continue;
+                }
+                if (!strcmp(name, "firmware_ver")) {
+                    snprintf(u.firmware_ver, sizeof u.firmware_ver, "%s", val);
+                    u.fw_ver_explicit = 1;
+                    continue;
+                }
+            }
+            size_t llen = strlen(line);
+            if (custom_len + llen + 2 < sizeof custom) {
+                memcpy(custom + custom_len, line, llen);
+                custom_len += llen;
+                custom[custom_len++] = '\n';
+                custom[custom_len] = 0;
+            }
+        }
+        fclose(rf);
+    }
+
+    FILE* wf = fopen(tmp, "w");
+    if (!wf) return;
+
+    fprintf(wf,
+        KEYS_CONF_HEADER "\n"
         "#\n"
-        "# Created automatically on first launch. Existing entries are preserved.\n"
-        "# Missing template options are appended commented with '#'.\n"
+        "# On PS5, created automatically on first launch at /data/switchstore/keys.conf.\n"
+        "# Older configs without the (v1) header are migrated cleanly once, keeping\n"
+        "# your existing values and commenting out unused options.\n"
+        "#\n"
         "# Format: <name> <value> (one entry per line, separated by whitespace).\n"
         "# Lines starting with '#' and blank lines are ignored.\n"
         "# Re-read on every check/download — no rebuild or restart required.\n"
         "#\n"
         "# Uncomment and replace with your own URL(s):\n"
         "\n"
-        "# Archive with prod.keys/title.keys, or JSON manifest with KEYS/DOWNLOAD link\n"
-        "# keys.zip https://example.invalid/latest.json\n"
-        "\n"
-        "# Firmware ZIP, or JSON manifest with FIRMWARE/DOWNLOAD link\n"
-        "# (When keys.zip and firmware share a URL, only one HTTP request is made.)\n"
-        "# firmware https://example.invalid/latest.json\n"
-        "\n"
-        "# Optional: direct separate URLs instead of keys.zip\n"
-        "# prod.keys https://example.invalid/prod.keys\n"
-        "# title.keys https://example.invalid/title.keys\n"
-        "\n"
-        "# Optional: force a fixed firmware version string.\n"
-        "# Leave commented out to detect dynamically from first_row.text.\n"
-        "# firmware_ver 23.5.0\n"
-        "\n"
-        "# Expected JSON manifest structure (when using a manifest endpoint):\n"
-        "# {\n"
-        "#   \"available\": true,\n"
-        "#   \"first_row\": {\n"
-        "#     \"text\": \"v23.5.0 (Latest) DOWNLOAD\",\n"
-        "#     \"links\": [\n"
-        "#       { \"label\": \"KEYS\", \"href\": \"<url or base64 url>\" },\n"
-        "#       { \"label\": \"FIRMWARE\", \"href\": \"<url or base64 url>\" }\n"
-        "#     ]\n"
-        "#   },\n"
-        "#   \"content_hash\": \"<optional hash used for update detection>\"\n"
-        "# }\n";
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0666);
-    if (fd >= 0) {
-        FILE* f = fdopen(fd, "w");
-        if (f) {
-            fputs(tmpl, f);
-            fclose(f);
-            slog("keys: created template %s", path);
-        } else {
-            close(fd);
-        }
+        "# Archive with prod.keys/title.keys, or JSON manifest with KEYS/DOWNLOAD link\n");
+    if (u.keys_zip[0]) fprintf(wf, "keys.zip %s\n", u.keys_zip);
+    else fputs("# keys.zip https://example.invalid/latest.json\n", wf);
+
+    fputs("\n"
+          "# Firmware ZIP, or JSON manifest with FIRMWARE/DOWNLOAD link\n"
+          "# (When keys.zip and firmware share a URL, only one HTTP request is made.)\n", wf);
+    if (u.firmware[0]) fprintf(wf, "firmware %s\n", u.firmware);
+    else fputs("# firmware https://example.invalid/latest.json\n", wf);
+
+    fputs("\n"
+          "# Optional: direct separate URLs instead of keys.zip\n", wf);
+    if (u.prod_keys[0]) fprintf(wf, "prod.keys %s\n", u.prod_keys);
+    else fputs("# prod.keys https://example.invalid/prod.keys\n", wf);
+    if (u.title_keys[0]) fprintf(wf, "title.keys %s\n", u.title_keys);
+    else fputs("# title.keys https://example.invalid/title.keys\n", wf);
+
+    fputs("\n"
+          "# Optional: force a fixed firmware version string.\n"
+          "# Leave commented out to detect dynamically from first_row.text.\n", wf);
+    if (u.fw_ver_explicit && u.firmware_ver[0]) fprintf(wf, "firmware_ver %s\n", u.firmware_ver);
+    else fputs("# firmware_ver 23.5.0\n", wf);
+
+    fputs("\n"
+          "# Expected JSON manifest structure (when using a manifest endpoint):\n"
+          "# {\n"
+          "#   \"available\": true,\n"
+          "#   \"first_row\": {\n"
+          "#     \"text\": \"v23.5.0 (Latest) DOWNLOAD\",\n"
+          "#     \"links\": [\n"
+          "#       { \"label\": \"KEYS\", \"href\": \"<url or base64 url>\" },\n"
+          "#       { \"label\": \"FIRMWARE\", \"href\": \"<url or base64 url>\" }\n"
+          "#     ]\n"
+          "#   },\n"
+          "#   \"content_hash\": \"<optional hash used for update detection>\"\n"
+          "# }\n", wf);
+
+    if (custom_len > 0) {
+        fputs("\n# Preserved custom entries:\n", wf);
+        fputs(custom, wf);
+    }
+
+    int err = ferror(wf);
+    if (fclose(wf) != 0 || err) {
+        unlink(tmp);
         return;
     }
-
-    /* Existing file: merge only missing option keys as commented entries. */
-    FILE* rf = fopen(path, "r");
-    if (!rf) return;
-    int has_zip = 0, has_fw = 0, has_prod = 0, has_title = 0, has_ver = 0;
-    int any_bytes = 0, last_ch = '\n';
-    char line[1200];
-    while (fgets(line, sizeof line, rf)) {
-        size_t len = strlen(line);
-        if (len > 0) {
-            any_bytes = 1;
-            last_ch = (unsigned char)line[len - 1];
-        }
-        const char* p = line;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p == '#') {
-            p++;
-            while (*p == ' ' || *p == '\t') p++;
-        }
-        char tok[64];
-        if (sscanf(p, "%63s", tok) == 1) {
-            if (!strcmp(tok, "keys.zip")) has_zip = 1;
-            else if (!strcmp(tok, "firmware")) has_fw = 1;
-            else if (!strcmp(tok, "prod.keys")) has_prod = 1;
-            else if (!strcmp(tok, "title.keys")) has_title = 1;
-            else if (!strcmp(tok, "firmware_ver")) has_ver = 1;
-        }
-    }
-    fclose(rf);
-
-    if (has_zip && has_fw && has_prod && has_title && has_ver) return;
-
-    if (!any_bytes) {
-        FILE* wf = fopen(path, "w");
-        if (wf) {
-            fputs(tmpl, wf);
-            fclose(wf);
-            slog("keys: created template %s", path);
-        }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
         return;
     }
-
-    FILE* af = fopen(path, "a");
-    if (!af) return;
-    if (last_ch != '\n') fputc('\n', af);
-    fputs("\n# Added options (uncomment and replace with your own URL):\n", af);
-    if (!has_zip)
-        fputs("# Archive with prod.keys/title.keys, or JSON manifest with KEYS/DOWNLOAD link\n"
-              "# keys.zip https://example.invalid/latest.json\n", af);
-    if (!has_fw)
-        fputs("# Firmware ZIP, or JSON manifest with FIRMWARE/DOWNLOAD link\n"
-              "# firmware https://example.invalid/latest.json\n", af);
-    if (!has_prod)
-        fputs("# prod.keys https://example.invalid/prod.keys\n", af);
-    if (!has_title)
-        fputs("# title.keys https://example.invalid/title.keys\n", af);
-    if (!has_ver)
-        fputs("# Leave commented out to detect dynamically from first_row.text.\n"
-              "# firmware_ver 23.5.0\n", af);
-    fclose(af);
-    slog("keys: merged missing template options into %s", path);
+    slog("keys: %s %s", existed ? "migrated to v1 format" : "created template", path);
 }
 
 static void keys_boot_check(void) {
