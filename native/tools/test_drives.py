@@ -729,6 +729,171 @@ for _ in range(100):
 check("url-safe unpadded base64 JSON href decodes and extracts zip",
       c_k == 200 and ks["state"] == "done" and kt.exists() and TITLE_4.strip() in kt.read_bytes(), (c_k, ks))
 
+# Combined manifest format: first_row.text + labeled KEYS / FIRMWARE Base64 links
+FILES["/api_dual_manifest"] = json.dumps({
+    "available": True,
+    "checked_at": "2026-12-21T03:09:30.947699",
+    "changed": False,
+    "first_row": {
+        "text": "v23.5.0 (Latest) DOWNLOAD",
+        "links": [
+            {"label": "KEYS", "href": base64.urlsafe_b64encode(b"http://127.0.0.1:8099/keys_bundle.zip").decode().rstrip("=")},
+            {"label": "FIRMWARE", "href": base64.urlsafe_b64encode(b"http://127.0.0.1:8099/my_fw.zip").decode().rstrip("=")},
+        ],
+    },
+    "content_hash": "abc",
+    "status_code": 200,
+}).encode()
+FILES["/api_keys_only_manifest"] = json.dumps({
+    "first_row": {
+        "text": "v23.5.0",
+        "links": [
+            {"label": "KEYS", "href": base64.urlsafe_b64encode(b"http://127.0.0.1:8099/keys_bundle.zip").decode().rstrip("=")},
+            {"label": "FIRMWARE", "href": ""},
+        ],
+    }
+}).encode()
+
+kt.unlink()
+c_k, r_k = api("/api/keys/fetch", {"force": True, "zipUrl": "http://127.0.0.1:8099/api_dual_manifest"})
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    if not ks.get("fetching") and ks["state"] in ("done", "error"): break
+    time.sleep(0.05)
+check("dual manifest resolves KEYS href and extracts keys",
+      c_k == 200 and ks["state"] == "done" and kp.read_bytes() == PROD_13
+      and kt.exists() and TITLE_4.strip() in kt.read_bytes(), (c_k, ks))
+
+c_f, r_f = api("/api/firmware/fetch", {"url": "http://127.0.0.1:8099/api_dual_manifest"})
+for _ in range(100):
+    fs = api("/api/firmware")[1]
+    if not fs.get("fetching") and fs["state"] in ("done", "error"): break
+    time.sleep(0.05)
+check("dual manifest resolves FIRMWARE href and detects version from text",
+      c_f == 200 and fs["state"] == "done" and fs["ncaCount"] == 2
+      and fs["version"] == "23.5.0" and (fwdir / "aaaa.nca").exists() and (fwdir / "bbbb.nca").exists(), (c_f, fs))
+
+c_f, r_f = api("/api/firmware/fetch", {"url": "http://127.0.0.1:8099/api_keys_only_manifest"})
+for _ in range(100):
+    fs = api("/api/firmware")[1]
+    if not fs.get("fetching") and fs["state"] in ("done", "error"): break
+    time.sleep(0.05)
+check("firmware fetch refuses to fall back to KEYS href and keeps existing NCAs",
+      c_f == 200 and fs["state"] == "error" and fs["ncaCount"] == 2 and fs["version"] == "23.5.0", (c_f, fs))
+
+# Manual deletion clears stale "done" status / message and firmware version
+c_f, r_f = api("/api/firmware/fetch", {"url": "http://127.0.0.1:8099/api_dual_manifest"})
+for _ in range(100):
+    fs = api("/api/firmware")[1]
+    if not fs.get("fetching") and fs["state"] in ("done", "error"): break
+    time.sleep(0.05)
+for p in (kp, kt, ukp, ukt, fwdir / "aaaa.nca", fwdir / "bbbb.nca"):
+    if p.exists(): p.unlink()
+ks_del = api("/api/keys")[1]
+fs_del = api("/api/firmware")[1]
+check("manual deletion clears stale keys and firmware status",
+      ks_del["state"] == "idle" and ks_del["message"] == ""
+      and fs_del["state"] == "idle" and fs_del["message"] == "" and fs_del["version"] == "", (ks_del, fs_del))
+
+# Remote update detection + up-to-date guard + force re-download
+FILES["/api_dual_manifest"] = json.dumps({
+    "available": True,
+    "first_row": {
+        "text": "v23.5.0 (Latest) DOWNLOAD",
+        "links": [
+            {"label": "KEYS", "href": base64.urlsafe_b64encode(b"http://127.0.0.1:8099/keys_bundle.zip").decode().rstrip("=")},
+            {"label": "FIRMWARE", "href": base64.urlsafe_b64encode(b"http://127.0.0.1:8099/my_fw.zip").decode().rstrip("=")},
+        ],
+    },
+    "content_hash": "h1",
+    "status_code": 200,
+}).encode()
+kconf.write_text(
+    "keys.zip http://127.0.0.1:8099/api_dual_manifest\n"
+    "firmware http://127.0.0.1:8099/api_dual_manifest\n"
+)
+api("/api/keys/fetch", {"force": True})
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    if not ks.get("fetching") and ks["state"] in ("done", "error"): break
+    time.sleep(0.05)
+api("/api/firmware/fetch", {"force": True})
+for _ in range(100):
+    fs = api("/api/firmware")[1]
+    if not fs.get("fetching") and fs["state"] in ("done", "error"): break
+    time.sleep(0.05)
+
+api("/api/setup/check", {"force": True})
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    fs = api("/api/firmware")[1]
+    if not ks.get("checking") and not fs.get("checking"): break
+    time.sleep(0.05)
+check("setup/check marks identical remote manifest as upToDate",
+      ks.get("upToDate") and not ks.get("updateAvailable")
+      and fs.get("upToDate") and not fs.get("updateAvailable"), (ks, fs))
+
+c_nf, r_nf = api("/api/firmware/fetch", {"force": False})
+check("firmware/fetch with force=false skips when upToDate",
+      c_nf == 200 and r_nf.get("started") is False and r_nf.get("upToDate") is True, (c_nf, r_nf))
+
+FILES["/api_dual_manifest"] = json.dumps({
+    "available": True,
+    "first_row": {
+        "text": "v24.0.0 (Latest) DOWNLOAD",
+        "links": [
+            {"label": "KEYS", "href": base64.urlsafe_b64encode(b"http://127.0.0.1:8099/keys_bundle.zip").decode().rstrip("=")},
+            {"label": "FIRMWARE", "href": base64.urlsafe_b64encode(b"http://127.0.0.1:8099/my_fw.zip").decode().rstrip("=")},
+        ],
+    },
+    "content_hash": "h2",
+    "status_code": 200,
+}).encode()
+api("/api/setup/check", {"force": True})
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    fs = api("/api/firmware")[1]
+    if not ks.get("checking") and not fs.get("checking"): break
+    time.sleep(0.05)
+check("setup/check detects newer remote manifest version",
+      ks.get("updateAvailable") and not ks.get("upToDate") and ks.get("remoteVersion") == "24.0.0"
+      and fs.get("updateAvailable") and not fs.get("upToDate") and fs.get("remoteVersion") == "24.0.0", (ks, fs))
+
+api("/api/firmware/fetch", {"force": False})
+for _ in range(100):
+    fs = api("/api/firmware")[1]
+    if not fs.get("fetching") and fs["state"] in ("done", "error"): break
+    time.sleep(0.05)
+check("firmware update clears updateAvailable and records new version",
+      fs["state"] == "done" and fs["version"] == "24.0.0" and fs.get("upToDate") and not fs.get("updateAvailable"), fs)
+
+# GET /api/library?check=force bypasses the 5-min cache; plain /api/library does not trigger a remote check
+FILES["/api_dual_manifest"] = json.dumps({
+    "available": True,
+    "first_row": {
+        "text": "v24.1.0 (Latest) DOWNLOAD",
+        "links": [
+            {"label": "KEYS", "href": base64.urlsafe_b64encode(b"http://127.0.0.1:8099/keys_bundle.zip").decode().rstrip("=")},
+            {"label": "FIRMWARE", "href": base64.urlsafe_b64encode(b"http://127.0.0.1:8099/my_fw.zip").decode().rstrip("=")},
+        ],
+    },
+    "content_hash": "h3",
+    "status_code": 200,
+}).encode()
+lib_plain = api("/api/library")[1]
+check("plain /api/library does not trigger remote check",
+      lib_plain.get("firmware", {}).get("remoteVersion") == "24.0.0"
+      and not lib_plain.get("firmware", {}).get("checking"), lib_plain.get("firmware"))
+api("/api/library?check=force")
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    fs = api("/api/firmware")[1]
+    if not ks.get("checking") and not fs.get("checking") and fs.get("remoteVersion") == "24.1.0": break
+    time.sleep(0.05)
+check("library?check=force bypasses cache and detects v24.1.0 immediately",
+      ks.get("remoteVersion") == "24.1.0" and ks.get("updateAvailable")
+      and fs.get("remoteVersion") == "24.1.0" and fs.get("updateAvailable"), (ks, fs))
+
 svc.terminate(); svc.wait()
 asan = (B / "asan.log").read_text()
 check("no memory errors", "ERROR: AddressSanitizer" not in asan and "runtime error" not in asan, asan[:1500])

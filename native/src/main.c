@@ -184,7 +184,7 @@ typedef struct { char key[12]; char label[32]; char path[96]; double free_b, tot
 typedef enum {
     J_NONE = 0, J_STATUS, J_CATS, J_CATALOG, J_COVER, J_DETAIL, J_START_DL, J_START_TEST, J_JOB, J_JOBS,
     J_CANCEL, J_PAUSE, J_RESUME, J_CLEAR, J_OPENED, J_START_SVC, J_STOP_SVC, J_LIB, J_LIB_DEL, J_APPLY_UPD, J_UPD_CHECK,
-    J_UPD_INSTALL, J_DIAG, J_DRIVES, J_FETCH_KEYS, J_FETCH_FW
+    J_UPD_INSTALL, J_DIAG, J_DRIVES, J_FETCH_KEYS, J_FETCH_FW, J_KF_CHECK
 } jkind_t;
 
 typedef struct job {
@@ -216,10 +216,10 @@ typedef struct job {
     egl_entry_t l_roms[120];
     egl_entry_t l_upd[120];
     int l_roms_n, l_upd_n;
-    int l_keys_prod, l_keys_title, l_keys_cfg;
-    char l_keys_state[24], l_keys_msg[200];
-    int l_fw_installed, l_fw_ncas, l_fw_cfg, l_fw_extracted;
-    char l_fw_ver[40], l_fw_state[24], l_fw_msg[200];
+    int l_keys_prod, l_keys_title, l_keys_cfg, l_keys_upd, l_keys_utd;
+    char l_keys_ver[40], l_keys_rver[40], l_keys_state[24], l_keys_msg[200];
+    int l_fw_installed, l_fw_ncas, l_fw_cfg, l_fw_extracted, l_fw_upd, l_fw_utd, l_kf_checking;
+    char l_fw_ver[40], l_fw_rver[40], l_fw_state[24], l_fw_msg[200];
     double l_fw_got, l_fw_total;
 
     /* download destinations */
@@ -376,11 +376,13 @@ typedef struct {
     int lib_sec;
     int lib_sel[3];
     int lib_top[3];
-    int keys_prod, keys_title, keys_cfg;
-    char keys_state[24], keys_msg[200];
-    int fw_installed, fw_ncas, fw_cfg, fw_extracted;
-    char fw_ver[40], fw_state[24], fw_msg[200];
+    int keys_prod, keys_title, keys_cfg, keys_upd, keys_utd;
+    char keys_ver[40], keys_rver[40], keys_state[24], keys_msg[200];
+    int fw_installed, fw_ncas, fw_cfg, fw_extracted, fw_upd, fw_utd, kf_checking;
+    char fw_ver[40], fw_rver[40], fw_state[24], fw_msg[200];
     double fw_got, fw_total;
+    int kf_confirm, kf_confirm_sel; /* 0 none, 1 keys up-to-date modal, 2 firmware up-to-date modal */
+    int kf_check_pending; /* force remote check once each time Keys & Firmware tab is entered */
     int lib_pending;
     unsigned int lib_last_poll;
     int lib_confirm; /* 0 none, 1 confirm delete, 2 delete request in flight */
@@ -1065,7 +1067,8 @@ static int thread_main(void* arg) {
         SDL_Delay(800);
         j->ok = 1;
     } else if (j->kind == J_LIB) {
-        snprintf(url, sizeof url, "%s/api/library", SERVICE_BASE);
+        snprintf(url, sizeof url, "%s/api/library%s", SERVICE_BASE,
+                 j->a == 2 ? "?check=force" : (j->a == 1 ? "?check=1" : ""));
         if (http_request("GET", url, NULL, NULL, &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
         else if (r.status != 200 || !r.body) { snprintf(j->err, sizeof j->err, "HTTP %d", r.status); http_resp_free(&r); }
         else {
@@ -1104,6 +1107,11 @@ static int thread_main(void* arg) {
                     j->l_keys_prod = jbool(jget(ko, "prod"), 0);
                     j->l_keys_title = jbool(jget(ko, "title"), 0);
                     j->l_keys_cfg = jbool(jget(ko, "configured"), 0);
+                    j->l_keys_upd = jbool(jget(ko, "updateAvailable"), 0);
+                    j->l_keys_utd = jbool(jget(ko, "upToDate"), 0);
+                    if (jbool(jget(ko, "checking"), 0)) j->l_kf_checking = 1;
+                    snprintf(j->l_keys_ver, sizeof j->l_keys_ver, "%s", jstr(jget(ko, "version"), ""));
+                    snprintf(j->l_keys_rver, sizeof j->l_keys_rver, "%s", jstr(jget(ko, "remoteVersion"), ""));
                     snprintf(j->l_keys_state, sizeof j->l_keys_state, "%s", jstr(jget(ko, "state"), "idle"));
                     snprintf(j->l_keys_msg, sizeof j->l_keys_msg, "%s", jstr(jget(ko, "message"), ""));
                 }
@@ -1113,7 +1121,11 @@ static int thread_main(void* arg) {
                     j->l_fw_ncas = jint(jget(fo, "ncaCount"), 0);
                     j->l_fw_cfg = jbool(jget(fo, "configured"), 0);
                     j->l_fw_extracted = jint(jget(fo, "extracted"), 0);
+                    j->l_fw_upd = jbool(jget(fo, "updateAvailable"), 0);
+                    j->l_fw_utd = jbool(jget(fo, "upToDate"), 0);
+                    if (jbool(jget(fo, "checking"), 0)) j->l_kf_checking = 1;
                     snprintf(j->l_fw_ver, sizeof j->l_fw_ver, "%s", jstr(jget(fo, "version"), ""));
+                    snprintf(j->l_fw_rver, sizeof j->l_fw_rver, "%s", jstr(jget(fo, "remoteVersion"), ""));
                     snprintf(j->l_fw_state, sizeof j->l_fw_state, "%s", jstr(jget(fo, "state"), "idle"));
                     snprintf(j->l_fw_msg, sizeof j->l_fw_msg, "%s", jstr(jget(fo, "message"), ""));
                     j->l_fw_got = jnum(jget(fo, "got"), 0);
@@ -1138,6 +1150,14 @@ static int thread_main(void* arg) {
             }
             j->ok = (r.status == 200);
             if (!j->ok && !j->err[0]) snprintf(j->err, sizeof j->err, "HTTP %d", r.status);
+            http_resp_free(&r);
+        }
+    } else if (j->kind == J_KF_CHECK) {
+        snprintf(url, sizeof url, "%s/api/setup/check", SERVICE_BASE);
+        const char* body = j->a ? "{\"force\":true}" : "{}";
+        if (http_request("POST", url, NULL, body, &r, err, sizeof err) != 0) snprintf(j->err, sizeof j->err, "%s", err);
+        else {
+            j->ok = (r.status == 200);
             http_resp_free(&r);
         }
     } else if (j->kind == J_DRIVES) {
@@ -1748,10 +1768,13 @@ static void request_library(void) {
     if (!app.online || g_lib_job || app.lib_pending) return;
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
+    int force_check = (app.screen == SCR_LIBRARY && app.lib_sec == 2 && app.kf_check_pending) ? 1 : 0;
     j->kind = J_LIB;
+    j->a = force_check ? 2 : 0;
     app.lib_pending = 1;
     app.lib_last_poll = SDL_GetTicks();
     if (!start_job_slot(&g_lib_job, j)) app.lib_pending = 0;
+    else if (force_check) app.kf_check_pending = 0;
 }
 
 /* Open the destination window. key = NULL reads the drives, else saves that
@@ -1798,6 +1821,15 @@ static void request_fetch_fw(void) {
     job_t* j = calloc(1, sizeof(job_t));
     if (!j) return;
     j->kind = J_FETCH_FW;
+    start_job(j);
+}
+
+static void request_kf_check(int force) {
+    if (g_job) return;
+    job_t* j = calloc(1, sizeof(job_t));
+    if (!j) return;
+    j->kind = J_KF_CHECK;
+    j->a = force ? 1 : 0;
     start_job(j);
 }
 
@@ -2471,13 +2503,21 @@ static void consume_job(job_t* j) {
             app.keys_prod = j->l_keys_prod;
             app.keys_title = j->l_keys_title;
             app.keys_cfg = j->l_keys_cfg;
+            app.keys_upd = j->l_keys_upd;
+            app.keys_utd = j->l_keys_utd;
+            snprintf(app.keys_ver, sizeof app.keys_ver, "%s", j->l_keys_ver);
+            snprintf(app.keys_rver, sizeof app.keys_rver, "%s", j->l_keys_rver);
             snprintf(app.keys_state, sizeof app.keys_state, "%s", j->l_keys_state);
             snprintf(app.keys_msg, sizeof app.keys_msg, "%s", j->l_keys_msg);
             app.fw_installed = j->l_fw_installed;
             app.fw_ncas = j->l_fw_ncas;
             app.fw_cfg = j->l_fw_cfg;
             app.fw_extracted = j->l_fw_extracted;
+            app.fw_upd = j->l_fw_upd;
+            app.fw_utd = j->l_fw_utd;
+            app.kf_checking = j->l_kf_checking;
             snprintf(app.fw_ver, sizeof app.fw_ver, "%s", j->l_fw_ver);
+            snprintf(app.fw_rver, sizeof app.fw_rver, "%s", j->l_fw_rver);
             snprintf(app.fw_state, sizeof app.fw_state, "%s", j->l_fw_state);
             snprintf(app.fw_msg, sizeof app.fw_msg, "%s", j->l_fw_msg);
             app.fw_got = j->l_fw_got;
@@ -2498,6 +2538,8 @@ static void consume_job(job_t* j) {
             app.lib_note_err = 1;
         }
         app.lib_note_ms = SDL_GetTicks();
+        app.lib_last_poll = 0;
+    } else if (j->kind == J_KF_CHECK) {
         app.lib_last_poll = 0;
     } else if (j->kind == J_DRIVES) {
         app.drv_loading = 0;
@@ -3832,6 +3874,7 @@ static void open_library(void) {
     app.screen = SCR_LIBRARY;
     app.lib_confirm = 0;
     if (!app.online) rescan_egl(); /* the service also lists the other drives */
+    if (app.lib_sec == 2) app.kf_check_pending = 1;
     app.lib_last_poll = 0; /* force a fresh /api/library request */
 }
 
@@ -3961,6 +4004,8 @@ static uint32_t egl_extras(const egl_entry_t* e, int is_upd, char* out, size_t c
     return upd > 1 ? C_AMBER : C_GREEN;
 }
 
+static void draw_kf_confirm(void);
+
 static void draw_library(void) {
     draw_background();
     draw_topbar();
@@ -4022,7 +4067,8 @@ static void draw_library(void) {
     if (sec > 2) sec = 2;
     egl_entry_t* list = sec == 1 ? g_egl_upd : g_egl_roms;
     int n = sec == 2 ? 2 : (sec == 1 ? g_egl_upd_n : g_egl_roms_n);
-    int missing_kf = (!app.keys_prod ? 1 : 0) + (!app.fw_installed ? 1 : 0);
+    int missing_kf = ((!app.keys_prod || !app.keys_title || app.keys_upd) ? 1 : 0) +
+                     ((!app.fw_installed || app.fw_upd) ? 1 : 0);
 
     const int sy = 258, sh = 50;
     int sx = 100;
@@ -4043,7 +4089,14 @@ static void draw_library(void) {
         snprintf(line, sizeof line, "%d file%s  ·  %s", n, n == 1 ? "" : "s", tb);
         ui_text_right(F_SM, 1820, trow, line, C_TEXT3);
     } else {
-        ui_text_right(F_SM, 1820, trow, "/data/switchstore/keys.conf", C_TEXT3);
+        int sel2 = app.lib_sel[2] == 1 ? 1 : 0;
+        const char* rt = "Press Cross to download";
+        if (app.kf_checking) rt = "Checking for updates...";
+        else if (!app.keys_cfg && !app.fw_cfg) rt = "/data/switchstore/keys.conf";
+        else if (sel2 == 0 ? app.keys_upd : app.fw_upd) rt = "Update available  ·  Cross to update";
+        else if (sel2 == 0 ? (app.keys_prod && app.keys_title && app.keys_utd)
+                           : (app.fw_installed && app.fw_utd)) rt = "Up to date  ·  Cross for options";
+        ui_text_right(F_SM, 1820, trow, rt, app.kf_checking ? C_AMBER : C_TEXT3);
     }
 
     /* list panel */
@@ -4063,34 +4116,61 @@ static void draw_library(void) {
             if (is_sel) draw_focus_glow(rx, y, rw, rh, 16);
             ui_round_rect_grad(rx, y, rw, rh, 16, is_sel ? 0xFF23232Au : 0xFF1B1B20u, 0xFF111113u);
             ui_round_rect_outline(rx, y, rw, rh, 16, is_sel ? 2 : 1, is_sel ? 0xFFFFFFFFu : C_LINE);
-            uint32_t acc = r == 0 ? (app.keys_prod && app.keys_title ? C_GREEN : C_AMBER)
-                                  : (app.fw_installed ? C_GREEN : C_AMBER);
+            uint32_t acc = r == 0 ? ((app.keys_prod && app.keys_title && !app.keys_upd) ? C_GREEN : C_AMBER)
+                                  : ((app.fw_installed && !app.fw_upd) ? C_GREEN : C_AMBER);
             ui_round_rect(rx + 18, y + 20, 5, rh - 40, 2, acc);
             const char* title = r == 0 ? "Download Keys (prod.keys & title.keys)" : "Download Firmware";
             ui_text(F_TITLE, rx + 42, y + 22, title, C_TEXT);
-            char detail[260], badge[64];
+            char detail[320], badge[64];
             uint32_t bcol = C_TEXT2;
             if (r == 0) {
-                snprintf(detail, sizeof detail, "prod.keys: %s  ·  title.keys: %s%s%s",
+                char status_extra[120] = "";
+                if (app.keys_upd && app.keys_rver[0])
+                    snprintf(status_extra, sizeof status_extra, "  ·  Update available: v%s", app.keys_rver);
+                else if (app.keys_upd)
+                    snprintf(status_extra, sizeof status_extra, "  ·  Update available");
+                else if (app.keys_utd && !app.keys_msg[0])
+                    snprintf(status_extra, sizeof status_extra, "  ·  Latest version installed");
+                snprintf(detail, sizeof detail, "prod.keys: %s  ·  title.keys: %s%s%s%s%s%s",
                          app.keys_prod ? "present" : "missing",
                          app.keys_title ? "present" : "missing",
-                         app.keys_msg[0] ? "  ·  " : "", app.keys_msg);
+                         app.keys_ver[0] ? "  ·  v" : "", app.keys_ver,
+                         app.keys_msg[0] ? "  ·  " : "", app.keys_msg, status_extra);
                 if (!strcmp(app.keys_state, "downloading")) { snprintf(badge, sizeof badge, "Downloading..."); bcol = C_AMBER; }
+                else if (!strcmp(app.keys_state, "extracting")) { snprintf(badge, sizeof badge, "Extracting..."); bcol = C_AMBER; }
+                else if (app.keys_upd) {
+                    if (app.keys_rver[0]) snprintf(badge, sizeof badge, "Update v%s", app.keys_rver);
+                    else snprintf(badge, sizeof badge, "Update");
+                    bcol = C_AMBER;
+                }
+                else if (app.keys_prod && app.keys_title && app.keys_utd) { snprintf(badge, sizeof badge, "Up to date"); bcol = C_GREEN; }
                 else if (app.keys_prod && app.keys_title) { snprintf(badge, sizeof badge, "Installed"); bcol = C_GREEN; }
                 else if (!app.keys_cfg) { snprintf(badge, sizeof badge, "No URL"); bcol = C_TEXT3; }
                 else { snprintf(badge, sizeof badge, "Missing"); bcol = C_AMBER; }
             } else {
-                char extra[120] = "";
+                char extra[160] = "";
                 if (!strcmp(app.fw_state, "downloading") && app.fw_total > 0)
                     snprintf(extra, sizeof extra, "  ·  %.0f%%", (app.fw_got / app.fw_total) * 100.0);
                 else if (!strcmp(app.fw_state, "extracting"))
                     snprintf(extra, sizeof extra, "  ·  %d NCAs", app.fw_extracted);
+                else if (app.fw_upd && app.fw_rver[0])
+                    snprintf(extra, sizeof extra, "  ·  Update available: v%s", app.fw_rver);
+                else if (app.fw_upd)
+                    snprintf(extra, sizeof extra, "  ·  Update available");
+                else if (app.fw_utd && !app.fw_msg[0])
+                    snprintf(extra, sizeof extra, "  ·  Latest version installed");
                 snprintf(detail, sizeof detail, "%d NCA file(s)%s%s%s%s%s",
                          app.fw_ncas,
                          app.fw_ver[0] ? "  ·  v" : "", app.fw_ver,
                          app.fw_msg[0] ? "  ·  " : "", app.fw_msg, extra);
                 if (!strcmp(app.fw_state, "downloading")) { snprintf(badge, sizeof badge, "Downloading"); bcol = C_AMBER; }
                 else if (!strcmp(app.fw_state, "extracting")) { snprintf(badge, sizeof badge, "Extracting"); bcol = C_AMBER; }
+                else if (app.fw_upd) {
+                    if (app.fw_rver[0]) snprintf(badge, sizeof badge, "Update v%s", app.fw_rver);
+                    else snprintf(badge, sizeof badge, "Update");
+                    bcol = C_AMBER;
+                }
+                else if (app.fw_installed && app.fw_utd) { snprintf(badge, sizeof badge, "Up to date"); bcol = C_GREEN; }
                 else if (app.fw_installed) { snprintf(badge, sizeof badge, "Installed"); bcol = C_GREEN; }
                 else if (!app.fw_cfg) { snprintf(badge, sizeof badge, "No URL"); bcol = C_TEXT3; }
                 else { snprintf(badge, sizeof badge, "Missing"); bcol = C_AMBER; }
@@ -4099,19 +4179,21 @@ static void draw_library(void) {
                          (r == 0 ? !strcmp(app.keys_state, "error") : !strcmp(app.fw_state, "error")) ? C_RED2 : C_TEXT3);
             ui_text_right(F_MED, rx + rw - 32, y + (rh - ui_text_h(F_MED)) / 2 - 1, badge, bcol);
         }
-        const int ny = y0 + 2 * (rh + gap) + 28;
-        ui_round_rect(rx, ny, rw, 170, 16, 0xFF141418u);
-        ui_round_rect_outline(rx, ny, rw, 170, 16, 1, C_LINE);
-        ui_text(F_TINY, rx + 28, ny + 22, "USER CONFIGURATION", C_RED2);
-        ui_text_clip(F_SM, rx + 28, ny + 52, rw - 56,
-                     "No keys or firmware URLs are included. Add URLs in KEY_SRC_* / FW_SRC_URL or /data/switchstore/keys.conf:",
-                     C_TEXT2);
-        ui_text_clip(F_SM, rx + 28, ny + 90, rw - 56,
-                     "prod.keys <url>    title.keys <url>    firmware <url>    firmware_ver 19.0.1",
-                     C_TEXT3);
-        ui_text_clip(F_SM, rx + 28, ny + 124, rw - 56,
-                     "Missing keys are also downloaded automatically on startup when their URL is configured. Existing keys are kept.",
-                     C_TEXT3);
+        if (!app.keys_cfg && !app.fw_cfg) {
+            const int ny = y0 + 2 * (rh + gap) + 28;
+            ui_round_rect(rx, ny, rw, 170, 16, 0xFF141418u);
+            ui_round_rect_outline(rx, ny, rw, 170, 16, 1, C_LINE);
+            ui_text(F_TINY, rx + 28, ny + 22, "USER CONFIGURATION", C_RED2);
+            ui_text_clip(F_SM, rx + 28, ny + 52, rw - 56,
+                         "No keys or firmware URLs are included. Add URLs in KEY_SRC_* / FW_SRC_URL or /data/switchstore/keys.conf:",
+                         C_TEXT2);
+            ui_text_clip(F_SM, rx + 28, ny + 90, rw - 56,
+                         "prod.keys <url>    title.keys <url>    firmware <url>    firmware_ver 19.0.1",
+                         C_TEXT3);
+            ui_text_clip(F_SM, rx + 28, ny + 124, rw - 56,
+                         "Missing keys are also downloaded automatically on startup when their URL is configured. Existing keys are kept.",
+                         C_TEXT3);
+        }
     } else if (n == 0) {
         const char* et = sec ? "No updates or DLC yet" : "No games yet";
         const char* es = sec ? "Updates and DLC are unpacked into this folder."
@@ -4179,6 +4261,10 @@ static void draw_library(void) {
         }
     }
 
+    if (app.kf_confirm) {
+        draw_kf_confirm();
+        return;
+    }
     if (app.lib_confirm) {
         draw_library_confirm();
         return;
@@ -4191,8 +4277,13 @@ static void draw_library(void) {
     hint_t hints[10];
     int nh = 0;
     if (sec == 2) {
-        hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Download"};
+        int sel2 = app.lib_sel[2] == 1 ? 1 : 0;
+        const char* xact = (sel2 == 0 ? app.keys_upd : app.fw_upd) ? "Update"
+                         : (sel2 == 0 ? (app.keys_prod && app.keys_title) : app.fw_installed) ? "Options"
+                         : "Download";
+        hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, xact};
         hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Select"};
+        if (app.online) hints[nh++] = (hint_t){BTN_L3, BTN_NONE, "Check updates"};
     } else {
         hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Delete file"};
         if (n > 0) hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Select"};
@@ -4210,6 +4301,51 @@ static void draw_library(void) {
     hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Back"};
     hints[nh++] = (hint_t){BTN_SQUARE, BTN_NONE, "Downloads"};
     hints[nh++] = (hint_t){BTN_OPTIONS, BTN_NONE, "Store"};
+    draw_hints(hints, nh);
+}
+
+static void draw_kf_confirm(void) {
+    int is_fw = (app.kf_confirm == 2);
+    const char* ver = is_fw ? app.fw_ver : app.keys_ver;
+    const int pw = 1100, ph = 490;
+    const int px = (1920 - pw) / 2, py = (1000 - ph) / 2;
+    const int ix = px + 48, iw = pw - 96;
+    ui_rect(0, 0, 1920, 1080, 0xCC050506u);
+    ui_round_rect_grad(px, py, pw, ph, 28, 0xFF1E1E23u, 0xFF0F0F12u);
+    ui_round_rect_outline(px, py, pw, ph, 28, 1, 0x38FFFFFFu);
+    ui_text(F_TINY, ix, py + 34, "KEYS & FIRMWARE", C_RED2);
+    ui_text(F_H1, ix, py + 56, is_fw ? "Firmware already up to date" : "Keys already up to date", C_TEXT);
+
+    char msg[200];
+    if (ver[0])
+        snprintf(msg, sizeof msg, "You already have the latest %s (v%s).", is_fw ? "firmware" : "keys", ver);
+    else
+        snprintf(msg, sizeof msg, "You already have the latest %s installed.", is_fw ? "firmware" : "keys");
+    ui_text_clip(F_SM, ix, py + 130, iw, msg, C_GREEN);
+    ui_text_clip(F_SM, ix, py + 162, iw, "No new version was found on the server. Force a fresh download anyway?", C_TEXT2);
+
+    const int y0 = py + 212, rh = 84, gap = 10;
+    const char* titles[2] = { "Keep current", "Force re-download" };
+    const char* subs[2] = {
+        "Close this dialog without downloading again",
+        is_fw ? "Download and reinstall firmware from the configured source"
+              : "Download and reinstall keys from the configured source"
+    };
+    for (int r = 0; r < 2; r++) {
+        int sel = (r == app.kf_confirm_sel);
+        int y = y0 + r * (rh + gap);
+        if (sel) draw_focus_glow(ix, y, iw, rh, 16);
+        ui_round_rect_grad(ix, y, iw, rh, 16, sel ? 0xFF23232Au : 0xFF1B1B20u, 0xFF111113u);
+        ui_round_rect_outline(ix, y, iw, rh, 16, sel ? 2 : 1, sel ? 0xFFFFFFFFu : C_LINE);
+        ui_text(F_MED, ix + 24, y + 12, titles[r], C_TEXT);
+        ui_text_clip(F_SMALL, ix + 24, y + 48, iw - 48, subs[r], C_TEXT3);
+    }
+
+    hint_t hints[3];
+    int nh = 0;
+    hints[nh++] = (hint_t){BTN_CROSS, BTN_NONE, "Confirm"};
+    hints[nh++] = (hint_t){BTN_DPAD, BTN_NONE, "Choose"};
+    hints[nh++] = (hint_t){BTN_CIRCLE, BTN_NONE, "Back"};
     draw_hints(hints, nh);
 }
 
@@ -4882,6 +5018,22 @@ static void open_detail_by_id(int wp_id, const char* fallback_title) {
 }
 
 static void handle_library_input(void) {
+    /* Keys & Firmware up-to-date confirmation modal */
+    if (app.kf_confirm) {
+        if (g_hits[PB_UP]) app.kf_confirm_sel = 0;
+        if (g_hits[PB_DOWN]) app.kf_confirm_sel = 1;
+        if (g_hits[PB_B] || g_hits[PB_START]) { app.kf_confirm = 0; return; }
+        if (g_hits[PB_A]) {
+            int mode = app.kf_confirm;
+            int sel = app.kf_confirm_sel;
+            app.kf_confirm = 0;
+            if (sel == 1 && app.online) {
+                if (mode == 1) request_fetch_keys();
+                else request_fetch_fw();
+            }
+        }
+        return;
+    }
     /* delete confirmation overlay owns the controller while it is open */
     if (app.lib_confirm == 2) return; /* waiting for the service reply */
     if (app.lib_confirm == 1) {
@@ -4895,6 +5047,8 @@ static void handle_library_input(void) {
     if (g_hits[PB_L1] || g_hits[PB_R1] || g_hits[PB_LEFT] || g_hits[PB_RIGHT]) {
         int step = (g_hits[PB_R1] || g_hits[PB_RIGHT]) ? 1 : 2;
         app.lib_sec = (app.lib_sec + step) % 3;
+        app.kf_check_pending = (app.lib_sec == 2) ? 1 : 0;
+        if (app.lib_sec == 2) app.lib_last_poll = 0;
         return;
     }
     int sec = app.lib_sec;
@@ -4903,9 +5057,31 @@ static void handle_library_input(void) {
     if (sec == 2) {
         if (g_hits[PB_UP]) app.lib_sel[2] = 0;
         if (g_hits[PB_DOWN]) app.lib_sel[2] = 1;
+        if (g_hits[PB_L3] && app.online) {
+            request_kf_check(1);
+            snprintf(app.lib_note, sizeof app.lib_note, "Checking for updates...");
+            app.lib_note_err = 0;
+            app.lib_note_ms = SDL_GetTicks();
+            return;
+        }
         if (g_hits[PB_A] && app.online) {
-            if (app.lib_sel[2] == 0) request_fetch_keys();
-            else request_fetch_fw();
+            if (app.lib_sel[2] == 0) {
+                if (!strcmp(app.keys_state, "downloading") || !strcmp(app.keys_state, "extracting")) return;
+                if (app.keys_cfg && app.keys_prod && app.keys_title && !app.keys_upd) {
+                    app.kf_confirm = 1;
+                    app.kf_confirm_sel = 0;
+                } else {
+                    request_fetch_keys();
+                }
+            } else {
+                if (!strcmp(app.fw_state, "downloading") || !strcmp(app.fw_state, "extracting")) return;
+                if (app.fw_cfg && app.fw_installed && !app.fw_upd) {
+                    app.kf_confirm = 2;
+                    app.kf_confirm_sel = 0;
+                } else {
+                    request_fetch_fw();
+                }
+            }
         }
         return;
     }
