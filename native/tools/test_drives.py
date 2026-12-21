@@ -1,5 +1,5 @@
 """End-to-end check of the download destinations. Started by test-drives.sh."""
-import ctypes, http.server, io, json, os, struct, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, zipfile, zlib
+import base64, ctypes, http.server, io, json, os, struct, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, zipfile, zlib
 from pathlib import Path
 
 B = Path(sys.argv[1])
@@ -698,6 +698,36 @@ for _ in range(100):
     time.sleep(0.05)
 check("empty JSON href fails cleanly without touching existing keys",
       c_k == 200 and ks["state"] == "error" and kp.read_bytes() == prev_prod and kt.read_bytes() == prev_title, (c_k, ks))
+
+# Base64-encoded href (standard padded and URL-safe unpadded)
+FILES["/api_keys_b64"] = json.dumps({
+    "links": [
+        {"label": "DOWNLOAD", "href": base64.b64encode(b"http://127.0.0.1:8099/keys_bundle.zip").decode()},
+    ]
+}).encode()
+FILES["/api_keys_b64url"] = json.dumps({
+    "links": [
+        {"label": "DOWNLOAD", "href": base64.urlsafe_b64encode(b"http://127.0.0.1:8099/keys_bundle.zip").decode().rstrip("=")},
+    ]
+}).encode()
+
+kt.unlink()
+c_k, r_k = api("/api/keys/fetch", {"force": True, "zipUrl": "http://127.0.0.1:8099/api_keys_b64"})
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    if not ks.get("fetching") and ks["state"] in ("done", "error"): break
+    time.sleep(0.05)
+check("base64 JSON href decodes and extracts zip",
+      c_k == 200 and ks["state"] == "done" and kt.exists() and TITLE_4.strip() in kt.read_bytes(), (c_k, ks))
+
+kt.unlink()
+c_k, r_k = api("/api/keys/fetch", {"force": True, "zipUrl": "http://127.0.0.1:8099/api_keys_b64url"})
+for _ in range(100):
+    ks = api("/api/keys")[1]
+    if not ks.get("fetching") and ks["state"] in ("done", "error"): break
+    time.sleep(0.05)
+check("url-safe unpadded base64 JSON href decodes and extracts zip",
+      c_k == 200 and ks["state"] == "done" and kt.exists() and TITLE_4.strip() in kt.read_bytes(), (c_k, ks))
 
 svc.terminate(); svc.wait()
 asan = (B / "asan.log").read_text()

@@ -7985,6 +7985,38 @@ static int keys_file_is_archive(const char* path) {
     return 0;
 }
 
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+static size_t b64_decode_str(const char* in, char* out, size_t cap) {
+    if (!in || !out || cap < 2) return 0;
+    unsigned int acc = 0;
+    int bits = 0;
+    size_t n = 0;
+    for (const unsigned char* p = (const unsigned char*)in; *p; p++) {
+        unsigned char c = *p;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        if (c == '=') break;
+        int v = b64_val(c);
+        if (v < 0) { out[0] = 0; return 0; }
+        acc = (acc << 6) | (unsigned int)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (n + 1 >= cap) { out[0] = 0; return 0; }
+            out[n++] = (char)((acc >> bits) & 0xFFu);
+        }
+    }
+    out[n] = 0;
+    return n;
+}
+
 static cJSON* json_find_links_array(cJSON* node, int depth) {
     if (!node || depth > 6) return NULL;
     if (cJSON_IsObject(node)) {
@@ -8026,6 +8058,11 @@ static int json_extract_links_href(const char* buf, size_t len, char* out, size_
             if (!href || !*href) continue;
             char cleaned[1024];
             clean_url(href, cleaned, sizeof cleaned);
+            if (!url_is_http(cleaned)) {
+                char decoded[1024];
+                if (b64_decode_str(href, decoded, sizeof decoded) > 0)
+                    clean_url(decoded, cleaned, sizeof cleaned);
+            }
             if (!cleaned[0] || !url_is_http(cleaned)) continue;
             if (label && !strcasecmp(label, "DOWNLOAD")) {
                 snprintf(out, cap, "%s", cleaned);
