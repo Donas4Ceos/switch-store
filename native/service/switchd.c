@@ -8675,12 +8675,11 @@ static int keys_fetch_async(const char* prod_url_in, const char* title_url_in, c
 static void ensure_keys_conf(void) {
     mkdir_p(DATA_ROOT);
     const char* path = DATA_ROOT "/keys.conf";
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0666);
-    if (fd < 0) return; /* already exists or cannot create */
     static const char tmpl[] =
         "# Action Man — Keys & Firmware configuration\n"
         "#\n"
-        "# Created automatically on first launch. Existing files are never overwritten.\n"
+        "# Created automatically on first launch. Existing entries are preserved.\n"
+        "# Missing template options are appended commented with '#'.\n"
         "# Format: <name> <value> (one entry per line, separated by whitespace).\n"
         "# Lines starting with '#' and blank lines are ignored.\n"
         "# Re-read on every check/download — no rebuild or restart required.\n"
@@ -8714,14 +8713,79 @@ static void ensure_keys_conf(void) {
         "#   },\n"
         "#   \"content_hash\": \"<optional hash used for update detection>\"\n"
         "# }\n";
-    FILE* f = fdopen(fd, "w");
-    if (f) {
-        fputs(tmpl, f);
-        fclose(f);
-        slog("keys: created template %s", path);
-    } else {
-        close(fd);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (fd >= 0) {
+        FILE* f = fdopen(fd, "w");
+        if (f) {
+            fputs(tmpl, f);
+            fclose(f);
+            slog("keys: created template %s", path);
+        } else {
+            close(fd);
+        }
+        return;
     }
+
+    /* Existing file: merge only missing option keys as commented entries. */
+    FILE* rf = fopen(path, "r");
+    if (!rf) return;
+    int has_zip = 0, has_fw = 0, has_prod = 0, has_title = 0, has_ver = 0;
+    int any_bytes = 0, last_ch = '\n';
+    char line[1200];
+    while (fgets(line, sizeof line, rf)) {
+        size_t len = strlen(line);
+        if (len > 0) {
+            any_bytes = 1;
+            last_ch = (unsigned char)line[len - 1];
+        }
+        const char* p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#') {
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+        }
+        char tok[64];
+        if (sscanf(p, "%63s", tok) == 1) {
+            if (!strcmp(tok, "keys.zip")) has_zip = 1;
+            else if (!strcmp(tok, "firmware")) has_fw = 1;
+            else if (!strcmp(tok, "prod.keys")) has_prod = 1;
+            else if (!strcmp(tok, "title.keys")) has_title = 1;
+            else if (!strcmp(tok, "firmware_ver")) has_ver = 1;
+        }
+    }
+    fclose(rf);
+
+    if (has_zip && has_fw && has_prod && has_title && has_ver) return;
+
+    if (!any_bytes) {
+        FILE* wf = fopen(path, "w");
+        if (wf) {
+            fputs(tmpl, wf);
+            fclose(wf);
+            slog("keys: created template %s", path);
+        }
+        return;
+    }
+
+    FILE* af = fopen(path, "a");
+    if (!af) return;
+    if (last_ch != '\n') fputc('\n', af);
+    fputs("\n# Added options (uncomment and replace with your own URL):\n", af);
+    if (!has_zip)
+        fputs("# Archive with prod.keys/title.keys, or JSON manifest with KEYS/DOWNLOAD link\n"
+              "# keys.zip https://example.invalid/latest.json\n", af);
+    if (!has_fw)
+        fputs("# Firmware ZIP, or JSON manifest with FIRMWARE/DOWNLOAD link\n"
+              "# firmware https://example.invalid/latest.json\n", af);
+    if (!has_prod)
+        fputs("# prod.keys https://example.invalid/prod.keys\n", af);
+    if (!has_title)
+        fputs("# title.keys https://example.invalid/title.keys\n", af);
+    if (!has_ver)
+        fputs("# Leave commented out to detect dynamically from first_row.text.\n"
+              "# firmware_ver 23.5.0\n", af);
+    fclose(af);
+    slog("keys: merged missing template options into %s", path);
 }
 
 static void keys_boot_check(void) {

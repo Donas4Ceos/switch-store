@@ -585,8 +585,15 @@ kp.write_bytes(CUSTOM_PROD)
 kt.unlink()
 kconf_before = kconf.read_text()
 svc = start()
-check("restart does not overwrite existing keys.conf",
-      kconf.read_text() == kconf_before, kconf.read_text()[:200])
+kconf_after = kconf.read_text()
+check("restart merges missing keys.conf options without touching existing lines",
+      kconf_after.startswith(kconf_before) and "# keys.zip " in kconf_after and kconf_after.count("firmware ") == 1,
+      kconf_after)
+# Second restart with all 5 keys present must be completely idempotent
+svc.terminate(); svc.wait()
+svc = start()
+check("second restart leaves merged keys.conf unchanged (idempotent)",
+      kconf.read_text() == kconf_after, kconf.read_text())
 for _ in range(100):
     ks = api("/api/keys")[1]
     if kt.exists() and ks["state"] in ("done", "error"): break
