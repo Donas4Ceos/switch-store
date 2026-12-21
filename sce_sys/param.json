@@ -8,7 +8,7 @@
   "conceptId": "99422",
   "contentBadgeType": 1,
   "contentId": "UP9000-PPSA99422_00-SWITCHSTORE00001",
-  "contentVersion": "02.009.018",
+  "contentVersion": "02.009.019",
   "downloadDataSize": 256,
   "gameIntent": { "permittedIntents": [ { "intentType": "launchActivity" } ] },
   "localizedParameters": { "defaultLanguage": "en-US", "en-US": { "titleName": "Action Man" } },

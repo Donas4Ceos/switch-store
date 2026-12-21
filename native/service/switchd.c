@@ -39,7 +39,7 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 
-#define SVC_VERSION "2.9.18-mods.11" /* NO-PR: differs from the official build so the app replaces a running official service */
+#define SVC_VERSION "2.9.19-mods.12" /* NO-PR: differs from the official build so the app replaces a running official service */
 #define ROMSLAB "https://romslab.com"
 #ifndef UPDATE_API_URL
 #define UPDATE_API_URL "https://api.github.com/repos/DoctorXGR/switch-store/releases/latest"
@@ -4290,11 +4290,18 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
     resolver_ctl_t rctl;
     CURLcode rc = CURLE_OK;
     int page_ok = 0;
+    int net_fail = 0;
     long page_status = 0;
-    for (int attempt = 0; attempt < 2 && !page_ok; attempt++) {
+    int tries404 = 0, tries_transient = 0;
+    /* FileKeeper's origin (Cloudflare) answers 530/502/503/504, 429 or drops
+       the connection during its own hiccups (~120 of the "filekeeper page
+       unexpected" failures in the v2.9.18 reports were HTTP 530). Retry those
+       a couple of times before giving up; 404 keeps its single retry. */
+    for (int attempt = 0; attempt < 8 && !page_ok; attempt++) {
         hc.location[0] = 0;
         hc.cookie[0] = 0;
         effective[0] = 0;
+        net_fail = 0;
         snprintf(cur_url, sizeof cur_url, "%s", share_url);
         page_status = 0;
         for (int hop = 0; hop < 5; hop++) {
@@ -4331,7 +4338,7 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
             }
             if (rc == CURLE_ABORTED_BY_CALLBACK && cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
             if (rc == CURLE_ABORTED_BY_CALLBACK) { snprintf(err, errcap, "filekeeper page timed out"); goto done; }
-            if (rc != CURLE_OK) { snprintf(err, errcap, "filekeeper page: %s", curl_easy_strerror(rc)); goto done; }
+            if (rc != CURLE_OK) { net_fail = 1; break; }
             if ((page_status == 301 || page_status == 302 || page_status == 303 || page_status == 307 ||
                  page_status == 308) && hc.location[0]) {
                 char nxt[2400];
@@ -4342,19 +4349,49 @@ static int resolve_filekeeper(const char* share_url, volatile int* cancel, char*
             }
             break;
         }
+        if (net_fail) {
+            int transient_rc = (rc == CURLE_OPERATION_TIMEDOUT || rc == CURLE_COULDNT_CONNECT ||
+                                rc == CURLE_RECV_ERROR || rc == CURLE_GOT_NOTHING ||
+                                rc == CURLE_SEND_ERROR || rc == CURLE_PARTIAL_FILE);
+            if (transient_rc && tries_transient < 2) {
+                tries_transient++;
+                slog("filekeeper page: %s - retrying (%d/2)", curl_easy_strerror(rc), tries_transient);
+                for (int sl = 0; sl < 20 * tries_transient; sl++) {
+                    if (cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
+                    usleep(100000);
+                }
+                continue;
+            }
+            snprintf(err, errcap, "filekeeper page: %s", curl_easy_strerror(rc));
+            goto done;
+        }
         snprintf(effective, sizeof effective, "%s", cur_url);
         if (page_status == 200 && strstr(m.data, "download-countdown")) {
             page_ok = 1;
             break;
         }
-        if (page_status == 404 && attempt == 0) {
+        if (page_status == 404 && tries404 == 0) {
+            tries404 = 1;
             slog("filekeeper page 404 (cookie=%s) - retrying once", hc.cookie[0] ? "yes" : "no");
+            continue;
+        }
+        int transient_http = (page_status >= 500 || page_status == 429 || page_status == 408);
+        if (transient_http && tries_transient < 2) {
+            tries_transient++;
+            slog("filekeeper page HTTP %ld - retrying (%d/2)", page_status, tries_transient);
+            for (int sl = 0; sl < 20 * tries_transient; sl++) {
+                if (cancel && *cancel) { snprintf(err, errcap, "cancelled"); goto done; }
+                usleep(100000);
+            }
             continue;
         }
         break;
     }
     if (!page_ok) {
-        snprintf(err, errcap, "filekeeper page unexpected (HTTP %ld)", page_status);
+        if (page_status >= 500 || page_status == 429 || page_status == 408)
+            snprintf(err, errcap, "FileKeeper is having server trouble (HTTP %ld) - try again in a minute", page_status);
+        else
+            snprintf(err, errcap, "filekeeper page unexpected (HTTP %ld)", page_status);
         goto done;
     }
 
@@ -5283,7 +5320,16 @@ static int download_to_file(job_t* j, const char* url, const char* fallback_name
             }
             if (d.total > 0) j->total = d.total;
             j->got = size ? size : j->got;
-            if (!dl_file_magic_ok(part)) {
+            /* A gateway/ISP block page can be compressed or otherwise pass
+               the file-signature sniff; its Content-Type still says it is a
+               web page instead of a game archive. */
+            int ct_page = 0;
+            if (d.status != 416 && d.ctype[0]) {
+                ct_page = contains_ci(d.ctype, "text/html") || contains_ci(d.ctype, "application/xhtml") ||
+                          contains_ci(d.ctype, "text/xml") || contains_ci(d.ctype, "application/json") ||
+                          contains_ci(d.ctype, "text/plain");
+            }
+            if (ct_page || !dl_file_magic_ok(part)) {
                 char snip[160];
                 dl_body_snippet(part, snip, sizeof snip);
                 slog("job %d: server sent a non-archive response (type=%s size=%lld url=%.120s) body=\"%s\" - not unpacking it",
@@ -6071,14 +6117,18 @@ static int create_job(int wp_id, const char* title, const char* url, const char*
     /* Multiple downloads can run side by side (each has its own thread/part
        file); the Downloads screen lets the user pause, resume or cancel any. */
     job_t* slot = NULL;
-    /* pressing download twice joins the running download instead of fetching
-       the same file in parallel */
+    /* The exact same option is already downloading: hand back the running
+       job instead of starting a duplicate worker that would write the same
+       file twice and burn two of the 12 slots (v2.9.18 reports showed the
+       same dlarchive update started twice within 3 seconds). */
     for (int i = 0; i < MAX_JOBS; i++) {
+        if (!g_jobs[i].used) continue;
         int s = g_jobs[i].state;
-        if (g_jobs[i].used && !g_jobs[i].cancel && s != JS_DONE && s != JS_FAILED && s != JS_CANCELLED &&
-            !strcmp(g_jobs[i].option_url, url)) {
+        if (g_jobs[i].cancel || s == JS_DONE || s == JS_FAILED || s == JS_CANCELLED) continue;
+        if (!strcmp(g_jobs[i].option_url, url)) {
             int id = g_jobs[i].id;
             pthread_mutex_unlock(&g_jobs_lock);
+            slog("download: same link is already downloading as job %d - not starting a duplicate", id);
             return id;
         }
     }
@@ -9458,33 +9508,20 @@ static void* conn_thread(void* arg) {
 int switchd_main(void) {
     signal(SIGPIPE, SIG_IGN);
     mkdir_p(DATA_ROOT);
-    install_id_get();
     mkdir_p(COVERS_DIR);
     mkdir_p(POSTS_DIR);
     mkdir_p(DL_DIR);
     mkdir_p(EGL_ROOT);
     mkdir_p(EGL_ROMS);
     mkdir_p(EGL_UPD);
-    /* Only our own work folders are swept on other drives: the games folder of
-       a USB drive belongs to the user and is never cleaned or rearranged. */
-    for (int i = 0; i < DRIVE_COUNT; i++) {
-        drive_t d;
-        if (drive_from_key(DRIVE_KEYS[i], &d) == 0 && drive_online(&d)) sweep_download_dir(d.work);
-    }
-    sweep_archive_files(EGL_ROMS);
-    sweep_archive_files(EGL_UPD);
-    migrate_eglantine_layout();
-    cleanup_legacy_switchstore();
-    slog("switchd %s starting", SVC_VERSION);
-    refresh_space();
-    curl_global_init(CURL_GLOBAL_DEFAULT);
-    keys_boot_check();
-    load_catalog();
-    load_library();
-    /* Bring back the release announced before a service restart so a prompt
-       the app is still showing can be confirmed right away. */
-    if (update_restore_pending()) slog("update: restored staged release %s from disk", g_upd_version);
 
+    /* Claim the service port BEFORE any cleanup or catalogue work. A second
+       switchd (elfldr payload launched twice, or the app starting the service
+       while an elfldr copy is still alive) used to run the startup sweeps
+       first: sweep_download_dir() deleted the live service's in-progress
+       job*.part files and sweep_archive_files() could delete an archive the
+       live service had just downloaded and was about to unpack. A duplicate
+       now exits here without touching anything. */
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) { slog("socket failed: %d", errno); return 1; }
     int one = 1;
@@ -9495,11 +9532,32 @@ int switchd_main(void) {
     sa.sin_port = htons(SVC_PORT);
     sa.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(srv, (struct sockaddr*)&sa, sizeof sa) != 0) {
-        slog("bind 127.0.0.1:%d failed: %d (already running?)", SVC_PORT, errno);
+        slog("bind 127.0.0.1:%d failed: %d - another service instance is already running, exiting", SVC_PORT, errno);
         close(srv);
         return 0;
     }
     if (listen(srv, 32) != 0) { slog("listen failed: %d", errno); close(srv); return 1; }
+
+    slog("switchd %s starting", SVC_VERSION);
+    install_id_get();
+    /* Only our own work folders are swept on other drives: the games folder of
+       a USB drive belongs to the user and is never cleaned or rearranged. */
+    for (int i = 0; i < DRIVE_COUNT; i++) {
+        drive_t d;
+        if (drive_from_key(DRIVE_KEYS[i], &d) == 0 && drive_online(&d)) sweep_download_dir(d.work);
+    }
+    sweep_archive_files(EGL_ROMS);
+    sweep_archive_files(EGL_UPD);
+    migrate_eglantine_layout();
+    cleanup_legacy_switchstore();
+    refresh_space();
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    keys_boot_check();
+    load_catalog();
+    load_library();
+    /* Bring back the release announced before a service restart so a prompt
+       the app is still showing can be confirmed right away. */
+    if (update_restore_pending()) slog("update: restored staged release %s from disk", g_upd_version);
     slog("listening on 127.0.0.1:%d", SVC_PORT);
 
     /* Mark crawling before the verifier threads start: they wait on this

@@ -14,7 +14,7 @@ creada desde `main`, que es igual que el original.
 |---|---|
 | Actualizaciones apagadas | `update_restore_pending` y `update_check_run` en `native/service/switchd.c` |
 | Envío de registros apagado | `diag_upload_now` en `native/service/switchd.c` |
-| Versión `2.9.18-mods.N` | `SVC_VERSION` en `switchd.c` y `APP_VERSION` en `native/src/main.c` |
+| Versión `2.9.19-mods.N` | `SVC_VERSION` en `switchd.c` y `APP_VERSION` en `native/src/main.c` |
 | Documentación y script propios | `AGENTS.md`, `CLAUDE.md`, `docs/*.md`, `native/tools/build-local.sh`, `native/tools/test-drives.sh`, `native/tools/test_drives.py` |
 
 En el código, cada cambio personal lleva la marca `NO-PR`. Todo cambio personal nuevo debe llevarla
@@ -35,7 +35,7 @@ y añadirse a esta tabla.
 
    ```bash
    git diff --name-only origin/main...HEAD
-   git grep -n -e "NO-PR" -e "2.9.18-mods"
+   git grep -n -e "NO-PR" -e "[0-9]-mods"
    ```
 
    La primera lista solo debe tener los archivos del cambio propuesto. La segunda debe salir vacía.

@@ -1,7 +1,7 @@
 # Action_Man
 
 Copia local de [DoctorXGR/switch-store](https://github.com/DoctorXGR/switch-store) para
-modificarla. Base: v2.9.18 (`171c90c`). `main` queda igual que el original; los cambios van en `mods`.
+modificarla. Base: v2.9.19 (`d713ac2`). `main` queda igual que el original; los cambios van en `mods`.
 
 Es una app de PS5 con jailbreak (`PPSA99422`) que muestra un catálogo, descarga archivos y los
 deja en las carpetas de EglantinePS5. Incluye un servidor opcional para PC.

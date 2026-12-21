@@ -1,6 +1,6 @@
 {
   "name": "action-man-store",
-  "version": "2.9.18",
+  "version": "2.9.19",
   "description": "A Switch game store for jailbroken PS5s: a native console storefront (PPSA99422) that crawls romslab, dlarchive, nswitchroms, romsns and romsswitch, resolves download links on the console and unpacks ROMs straight into EglantinePS5 \u2014 plus a zero-dependency PC storefront / RomM server.",
   "license": "SEE LICENSE IN LICENSE",
   "funding": {
